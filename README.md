@@ -1,3 +1,5 @@
+![Herdr Pocket — your agents, in your pocket](docs/cover.png)
+
 # Herdr Pocket
 
 A pocket remote for [herdr](https://herdr.dev) agents on your iPhone: a list of agents with live status, a
