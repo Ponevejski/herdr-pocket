@@ -1,0 +1,866 @@
+#!/usr/bin/env node
+'use strict';
+// Herdr Pocket — an iPhone remote for herdr agents. Node, no dependencies.
+//   node server.js            — run in the terminal
+//   node server.js install    — add to autostart (or update an existing install)
+//   node server.js uninstall  — remove from autostart
+//   node server.js tunnel herdr.example.com | off — access from anywhere via Cloudflare Tunnel (or turn it off)
+// The phone connects over home Wi-Fi: http://<mac>.local:8737 is the setup page,
+// https://<mac>.local:8738 is the app itself. With the tunnel — from anywhere at https://<address>.
+// The mac opens everything at http://localhost:8737.
+const http = require('http'), https = require('https'), fs = require('fs'), path = require('path'), os = require('os');
+const zlib = require('zlib'), crypto = require('crypto');
+const { execFile, execFileSync, spawn } = require('child_process');
+if (+process.versions.node.split('.')[0] < 20) { console.error('Node.js 20 or newer is required: brew install node'); process.exit(1); }
+
+const PORT = +process.env.PORT || 8737, TLS_PORT = PORT + 1;
+const HERDR = process.env.HERDR_BIN || 'herdr';
+// Send a push only if nobody has been at the mac for longer than this many seconds (0 — always send).
+const AWAY_SEC = +(process.env.AWAY_SEC ?? 60);
+// Contact for the push service. If Apple responds 403 BadJwtToken, put your own mailto: here.
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:herdr-pocket@example.com';
+const CLOUDFLARED = process.env.CLOUDFLARED_BIN || 'cloudflared';
+// Data and the autostart copy of the app live here: macOS doesn't let background processes read ~/Documents.
+const DATA = path.join(os.homedir(), 'Library', 'Application Support', 'Herdr Pocket');
+const PUB = path.join(__dirname, 'public');
+const STATE_FILE = path.join(DATA, 'state.json');
+const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
+const KEYS = new Set(['esc', 'enter', 'up', 'down', 'left', 'right', 'tab', 'shift+tab', 'ctrl+c', 'space', 'backspace',
+  '1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n']);
+
+// --- state: push key, subscriptions, paired devices, notification settings
+fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+const state = fs.existsSync(STATE_FILE) ? JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) : {};
+state.subs ||= [];
+// device: hash of its token, name, when paired and last seen, Face ID key. Used to be just a list of hashes.
+state.devices ||= (state.tokens || []).map(id => ({ id, name: 'iPhone', at: Date.now() }));
+delete state.tokens;
+state.settings = { done: true, asked: true, atMac: false, quiet: '', muted: [], always: [], ...state.settings };
+state.names ||= {}; // custom agent names from the app: terminal -> name (herdr names are Latin-only)
+const save = () => fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+let dirty = false; // "last seen" is written to disk once a minute, not on every request
+// Access from anywhere via the "herdr-pocket" Cloudflare Tunnel: an address like herdr.example.com is set by `node server.js tunnel`.
+const PUBLIC_HOST = process.env.PUBLIC_HOST || state.publicHost || '';
+
+// --- herdr
+const run = (cmd, args) => new Promise((resolve, reject) =>
+  execFile(cmd, args, { maxBuffer: 32 << 20 }, (err, out, stderr) => err ? reject(Object.assign(err, { stderr })) : resolve(out)));
+
+async function herdr(...args) {
+  try {
+    const out = await run(HERDR, args);
+    return out.trim() ? JSON.parse(out).result : null; // some commands (send-text) print nothing on success
+  } catch (e) {
+    let he;
+    try { he = JSON.parse(e.stderr).error; } catch {}
+    throw Object.assign(new Error(he?.message || (e.code === 'ENOENT' ? 'herdr not found in PATH' : e.message)), { code: he?.code || 'herdr_failed' });
+  }
+}
+
+// Claude sets the terminal title from the task; until there's a task it's just "Claude Code" — then use the agent name.
+const view = a => ({
+  id: a.pane_id, status: a.agent_status, seq: a.state_change_seq, kind: a.agent, project: path.basename(a.cwd),
+  title: state.names[a.terminal_id] || (a.terminal_title_stripped || '').replace(/^(Claude Code|claude)$/, '') || a.name || path.basename(a.cwd),
+  sid: a.agent === 'claude' ? a.agent_session?.value : undefined,
+});
+// What the agent is doing now or how it finished, and since when: for the list and the chat header.
+function brief(v, flat, lang) {
+  const last = flat?.[flat.length - 1], human = flat?.findLast(m => m.role === 'user');
+  return {
+    note: notice(v.status, flat, lang),
+    generic: !flat?.some(m => m.role === 'assistant'), // no reply text: the list shows just 'done'
+    doing: last && (last.role === 'tool' || last.role === 'note') ? last.text.split('\n')[0].slice(0, 140) : '',
+    since: (v.status === 'working' ? human?.at : last?.at) || track.get(v.id)?.at || null,
+  };
+}
+const flatOf = sid => { try { return chatOf(sid)?.flat; } catch { return null; } };
+async function agents(lang) {
+  return (await herdr('agent', 'list')).agents.map(a => { const v = view(a); return { ...v, ...brief(v, flatOf(v.sid), lang) }; });
+}
+
+// --- Claude Code transcript: ~/.claude/projects/<folder>/<session>.jsonl
+// The format is internal and may change; if the file isn't found, the client just shows the terminal screen.
+const CHUNK = 4 << 20, MAX_SCAN = 96 << 20; // read from the end in chunks, but no deeper than MAX_SCAN
+const MAX_FLAT = 1000, BLOCKS = 60;          // ponytail: "load earlier" pages back up to MAX_FLAT entries from the end; deeper — on the mac
+
+function readRange(file, start, end) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(Math.max(0, end - start));
+    fs.readSync(fd, buf, 0, buf.length, start);
+    return buf;
+  } finally { fs.closeSync(fd); }
+}
+
+// herdr remembers the id the session started with; after context compaction Claude continues in a new file.
+function transcriptFile(sid) {
+  for (let hop = 0; hop < 30 && /^[\w-]+$/.test(sid || ''); hop++) {
+    const dir = fs.readdirSync(PROJECTS).find(d => fs.existsSync(path.join(PROJECTS, d, sid + '.jsonl')));
+    if (!dir) return null;
+    const file = path.join(PROJECTS, dir, sid + '.jsonl');
+    const size = fs.statSync(file).size;
+    const next = [...readRange(file, Math.max(0, size - 65536), size).toString('utf8').matchAll(/^\{"type":"continued-in".*"continuedInSessionId":"([\w-]+)"/gm)].pop();
+    if (!next) return file;
+    sid = next[1];
+  }
+  return null;
+}
+
+function toolLabel(b) {
+  const i = b.input || {};
+  const arg = i.description || i.command || (i.file_path && path.basename(i.file_path)) || i.pattern || i.query || i.prompt ||
+    i.skill || i.url || i.questions?.[0]?.question || '';
+  return (b.name.replace(/^mcp__.*__/, '') + '  ' + String(arg).split('\n')[0]).trim().slice(0, 140);
+}
+
+function parseTranscript(text) {
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) continue;
+    let d;
+    try { d = JSON.parse(line); } catch { continue; } // truncated or partially written line
+    if (!d.message || d.isSidechain || d.isMeta || d.isCompactSummary) continue;
+    const c = d.message.content, at = Date.parse(d.timestamp) || 0;
+    const blocks = typeof c === 'string' ? [{ type: 'text', text: c }] : Array.isArray(c) ? c : [];
+    if (d.type === 'user') {
+      const text = blocks.map(b => b.type === 'text' ? b.text : b.type === 'image' ? '[image]' : '').join('\n').trim();
+      // origin exists in recent Claude Code versions; in older ones, filter out internal messages by the angle bracket
+      const human = d.origin ? d.origin.kind === 'human' : !text.startsWith('<');
+      if (/^\[Request interrupted/.test(text)) out.push({ id: d.uuid, role: 'stop', text: '', at }); // Esc in the terminal or on the phone
+      else if (human && text) out.push({ id: d.uuid, role: 'user', text, at });
+    } else if (d.type === 'assistant') {
+      blocks.forEach((b, i) => {
+        const id = `${d.uuid}.${i}`, diff = b.type === 'tool_use' && diffOf(b);
+        if (b.type === 'text' && b.text.trim()) out.push({ id, role: 'assistant', text: b.text, at });
+        else if (b.type === 'tool_use') out.push({ id, role: 'tool', text: toolLabel(b), at, ...(diff && { diff }) });
+        // non-empty thinking is a short "what I'm doing now" summary that Claude Code also shows in the terminal
+        else if (b.type === 'thinking' && b.thinking?.trim()) out.push({ id, role: 'note', text: b.thinking.trim(), at });
+      });
+    }
+  }
+  return out;
+}
+
+// A file edit as a diff: matching lines at the edges are context (up to three), between them — what was removed and added.
+function diffOf(b) {
+  const i = b.input || {};
+  const pairs = b.name === 'Edit' ? [[i.old_string, i.new_string]]
+    : b.name === 'MultiEdit' ? (i.edits || []).map(e => [e.old_string, e.new_string])
+    : b.name === 'Write' ? [['', i.content]] : null;
+  if (!pairs || typeof i.file_path !== 'string') return null;
+  const split = s => typeof s === 'string' && s ? s.split('\n') : [];
+  const lines = [];
+  let add = 0, del = 0;
+  for (const [o, n] of pairs) {
+    const a = split(o), c = split(n);
+    let s = 0, e = 0;
+    while (s < a.length && s < c.length && a[s] === c[s]) s++;
+    while (e < a.length - s && e < c.length - s && a[a.length - 1 - e] === c[c.length - 1 - e]) e++;
+    const gone = a.slice(s, a.length - e), added = c.slice(s, c.length - e);
+    add += added.length;
+    del += gone.length;
+    if (lines.length) lines.push(['…', '']);
+    lines.push(...a.slice(Math.max(0, s - 3), s).map(t => [' ', t]), ...gone.map(t => ['-', t]), ...added.map(t => ['+', t]),
+      ...a.slice(a.length - e, a.length - e + 3).map(t => [' ', t]));
+  }
+  return { file: i.file_path, add, del, lines: lines.slice(0, 150).map(([k, t]) => [k, t.slice(0, 300)]) };
+}
+
+// Consecutive tool calls collapse into one block: in the chat it's a single line "⚙ … · 12 more".
+// A file edit is a separate block with a diff.
+function toBlocks(flat, n = BLOCKS) {
+  const out = [];
+  for (const m of flat) {
+    const last = out[out.length - 1];
+    if (m.role === 'tool' && m.diff) out.push({ id: m.id, role: 'edit', text: m.text, ...m.diff });
+    else if (m.role !== 'tool') out.push(m);
+    else if (last?.role === 'tool') last.items.push(m.text);
+    else out.push({ id: m.id, role: 'tool', items: [m.text] });
+  }
+  return { blocks: out.slice(-n), more: out.length > n };
+}
+
+// The file can be hundreds of megabytes, and a single screenshot the agent read takes a megabyte in it.
+// So the first time we go from the end until we have enough messages, and after that read only what's new.
+const chats = new Map(); // file -> { at, flat }: at — how many bytes are already parsed
+function messages(sid, n) {
+  const file = transcriptFile(sid);
+  if (!file) return null;
+  const size = fs.statSync(file).size;
+  let c = chats.get(file);
+  if (!c || size < c.at) {
+    const probe = readRange(file, Math.max(0, size - 65536), size);
+    let end = size - probe.length + probe.lastIndexOf(10) + 1; // an incomplete last line will be read later
+    c = { at: end, flat: [] };
+    while (end > 0 && c.flat.length < MAX_FLAT && c.at - end < MAX_SCAN) {
+      const start = Math.max(0, end - CHUNK), buf = readRange(file, start, end);
+      let cut = start ? buf.indexOf(10) + 1 : 0;
+      if (cut === buf.length) cut = 0; // a single line longer than the chunk won't parse, skip it
+      c.flat = [...parseTranscript(buf.subarray(cut).toString('utf8')), ...c.flat];
+      end = start + cut;
+    }
+    chats.set(file, c);
+  }
+  if (size > c.at) {
+    const buf = readRange(file, c.at, size), cut = buf.lastIndexOf(10) + 1;
+    c.flat.push(...parseTranscript(buf.subarray(0, cut).toString('utf8')));
+    c.at += cut;
+  }
+  c.flat = c.flat.slice(-MAX_FLAT);
+  const { blocks, more } = toBlocks(c.flat, n);
+  return { mv: `${path.basename(file).slice(0, 8)}${c.at}:${n}`, messages: blocks, more, flat: c.flat };
+}
+const chatOf = (sid, n = BLOCKS) => sid && fs.existsSync(PROJECTS) ? messages(sid, n) : null;
+
+// The Claude Code dialog at the bottom of the screen — question, permission, folder trust: text and answer options.
+// A numbered option is picked by its digit; in an unnumbered list — with arrows and Enter.
+const RULE = /^\s*─{8,}\s*$/;
+function dialog(screen) {
+  const lines = screen.split('\n').map(l => l.replace(/\s+$/, ''));
+  const end = lines.findLastIndex(l => /Esc to cancel|Enter to (select|confirm)/.test(l));
+  if (end < 0) return null;
+  const from = Math.max(0, end - 80), num = l => l.match(/^\s*(?:❯\s*)?(\d)\.\s+(.*)$/), indent = l => l.match(/^\s*/)[0].length;
+  const options = [];
+  let start = -1;
+  for (let i = end - 1; i >= from && start < 0; i--) if (num(lines[i])?.[1] === '1') start = i;
+  if (start >= 0) {
+    for (let i = start; i < end; i++) {
+      const m = num(lines[i]), o = options[options.length - 1];
+      if (m && +m[1] === options.length + 1) options.push({ label: m[2], desc: '', keys: [m[1]] });
+      else if (o && !m && lines[i].trim() && !RULE.test(lines[i]) && indent(lines[i]) >= 4) o.desc += (o.desc ? ' ' : '') + lines[i].trim();
+    }
+  } else {
+    const sel = lines.findLastIndex((l, i) => i >= from && i < end && /^\s*❯\s+\S/.test(l));
+    if (sel < 0) return null;
+    const pad = indent(lines[sel]) + 2, item = i => lines[i]?.trim() && indent(lines[i]) === pad;
+    let a = sel, b = sel;
+    while (a - 1 > from && item(a - 1)) a--;
+    while (b + 1 < end && item(b + 1)) b++;
+    for (let i = a; i <= b; i++) {
+      const k = i - sel;
+      options.push({ label: lines[i].replace(/^\s*(❯\s*)?/, ''), desc: '', keys: [...Array(Math.abs(k)).fill(k > 0 ? 'down' : 'up'), 'enter'] });
+    }
+    start = a;
+  }
+  let top = start, step = null, header = null;
+  while (top > from && !RULE.test(lines[top - 1])) top--;
+  const text = [];
+  for (const l of lines.slice(top, start)) {
+    const t = l.trim();
+    if (!t || /^╌+$/.test(t) || t.startsWith('Tip:')) continue;
+    if (/^←.*→$/.test(t)) { // tabs for multiple questions: ☒ — already answered
+      const all = t.match(/[☐☒]/g) || [], done = (t.match(/☒/g) || []).length;
+      if (all.length > 1 && done < all.length) step = { n: done + 1, of: all.length };
+    } else if (/^[☐☒]\s/.test(t)) header = t.slice(2);
+    else text.push(t);
+  }
+  const q = text.findLastIndex(t => t.includes('?')), title = text.splice(q < 0 ? text.length - 1 : q, 1)[0] || '';
+  return {
+    title, body: text, step, header,
+    options: options.map(o => {
+      const [label, ...rest] = o.label.split(' · ');
+      return { label, desc: [rest.join(' · '), o.desc].filter(Boolean).join(' · '), keys: o.keys, ...(/^Type something\.?$/.test(label) && { custom: true }) };
+    }),
+  };
+}
+
+async function detail(id, knownMv, n, lang) {
+  const [{ agent }, screen] = await Promise.all([
+    herdr('agent', 'get', id),
+    run(HERDR, ['agent', 'read', id, '--source', 'recent', '--lines', '200', '--format', 'ansi']),
+  ]);
+  const a = view(agent), chat = chatOf(a.sid, n), s = state.settings;
+  return {
+    ...a, ...brief(a, chat?.flat, lang), screen, mv: chat?.mv || '', more: !!chat?.more,
+    muted: s.muted.includes(id), always: s.always.includes(id),
+    dialog: a.status === 'blocked' ? dialog(await run(HERDR, ['agent', 'read', id, '--source', 'visible', '--format', 'text'])) : null,
+    // messages: null — no transcript (not Claude); undefined (key omitted) — the client already has the latest
+    ...(chat?.mv === knownMv ? {} : { messages: chat?.messages ?? null }),
+  };
+}
+
+// The agent is waiting in a dialog and you type a message: close the dialog, like Esc in the terminal, and send it.
+async function prompt(id, text) {
+  try {
+    await herdr('agent', 'prompt', id, text);
+  } catch (e) {
+    if (e.code !== 'agent_blocked') throw e;
+    await herdr('agent', 'send-keys', id, 'esc');
+    await herdr('agent', 'wait', id, '--until', 'idle', '--until', 'done', '--until', 'working', '--timeout', '5000');
+    await herdr('agent', 'prompt', id, text);
+  }
+}
+
+// A custom answer: pick the "Type something" option, type the text, Enter.
+async function answer(id, n, text) {
+  await herdr('agent', 'send-keys', id, n);
+  await new Promise(r => setTimeout(r, 300));
+  await herdr('pane', 'send-text', id, text);
+  await herdr('agent', 'send-keys', id, 'enter');
+}
+
+// --- Web Push. The payload is encrypted with the phone's key (RFC 8291): Apple delivers it but can't read it.
+if (!state.vapid) {
+  state.vapid = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' });
+  save();
+}
+const vapidKey = crypto.createPrivateKey({ key: state.vapid, format: 'jwk' });
+const vapidPub = Buffer.concat([Buffer.from([4]), Buffer.from(state.vapid.x, 'base64url'), Buffer.from(state.vapid.y, 'base64url')]).toString('base64url');
+
+function vapidAuth(endpoint) {
+  const b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const unsigned = b64({ typ: 'JWT', alg: 'ES256' }) + '.' +
+    b64({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: VAPID_SUBJECT });
+  const sig = crypto.sign('sha256', Buffer.from(unsigned), { key: vapidKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+  return `vapid t=${unsigned}.${sig}, k=${vapidPub}`;
+}
+
+function encrypt(keys, text) {
+  const ua = Buffer.from(keys.p256dh, 'base64url'), auth = Buffer.from(keys.auth, 'base64url');
+  const ecdh = crypto.createECDH('prime256v1'), as = ecdh.generateKeys(), salt = crypto.randomBytes(16);
+  const hkdf = (ikm, salt, info, len) => Buffer.from(crypto.hkdfSync('sha256', ikm, salt, info, len));
+  const ikm = hkdf(ecdh.computeSecret(ua), auth, Buffer.concat([Buffer.from('WebPush: info\0'), ua, as]), 32);
+  const cipher = crypto.createCipheriv('aes-128-gcm',
+    hkdf(ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16), hkdf(ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12));
+  const body = Buffer.concat([cipher.update(Buffer.concat([Buffer.from(text), Buffer.from([2])])), cipher.final(), cipher.getAuthTag()]);
+  const head = Buffer.alloc(21);
+  salt.copy(head);
+  head.writeUInt32BE(4096, 16);
+  head[20] = as.length;
+  return Buffer.concat([head, as, body]);
+}
+
+async function sendPush(sub, data) {
+  try {
+    const r = await fetch(sub.endpoint, {
+      method: 'POST', body: encrypt(sub.keys, JSON.stringify(data)), signal: AbortSignal.timeout(15000),
+      headers: { Authorization: vapidAuth(sub.endpoint), 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '86400', Urgency: 'high' },
+    });
+    if (r.status === 404 || r.status === 410) { // subscription is dead (the app was removed)
+      state.subs = state.subs.filter(s => s.endpoint !== sub.endpoint);
+      save();
+    }
+    return r.ok ? null : `${r.status} ${(await r.text()).slice(0, 200)}`;
+  } catch (e) { return e.message; }
+}
+
+async function push(make) { // make(lang) -> data: each phone gets the text in its own language
+  for (const sub of [...state.subs]) {
+    const err = await sendPush(sub, make(state.devices.find(d => d.id === sub.dev)?.lang || sub.lang || 'en'));
+    if (err) console.error('push rejected:', err);
+  }
+}
+
+// Notification text: what the agent asked or how it finished.
+const plain = s => s.replace(/```[\s\S]*?```/g, ' ').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`#>|]+/g, '').replace(/\s+/g, ' ').trim();
+const clip = s => s.length > 180 ? s.slice(0, 179) + '…' : s;
+const NOTICE = {
+  ru: { waiting: 'Ждёт твоего ответа', asks: 'Спрашивает: ', permission: 'Просит разрешение: ', finished: 'Закончил работу' },
+  en: { waiting: 'Waiting for your answer', asks: 'Asks: ', permission: 'Needs permission: ', finished: 'Finished' },
+};
+function notice(status, flat, lang = 'en') {
+  const last = flat?.[flat.length - 1], T = NOTICE[lang] || NOTICE.en;
+  if (status === 'blocked') {
+    if (last?.role !== 'tool') return T.waiting;
+    const ask = last.text.match(/^AskUserQuestion\s+(.+)/);
+    return clip(ask ? T.asks + ask[1] : T.permission + last.text);
+  }
+  const said = flat?.findLast(m => m.role === 'assistant');
+  return said && clip(plain(said.text)) || T.finished;
+}
+
+const macIdleSec = async () =>
+  +(await run('ioreg', ['-c', 'IOHIDSystem', '-d', '4'])).match(/"HIDIdleTime" = (\d+)/)?.[1] / 1e9 || 0;
+
+// An event is the agent finishing work or asking a question. The status must hold for one tick to avoid catching flicker.
+const wantsAttention = (was, now) => now === 'blocked' || (was === 'working' && (now === 'done' || now === 'idle'));
+const track = new Map(); // id -> { status, was, ticks, at }
+async function watch() {
+  let list;
+  try { list = await agents(); } catch { return; } // herdr isn't running — try again on the next tick
+  const badge = list.filter(a => a.status === 'blocked' || a.status === 'done').length;
+  for (const a of list) {
+    const t = track.get(a.id);
+    if (!t) track.set(a.id, { status: a.status, ticks: 9, at: Date.now() }); // on server start, don't report old events
+    else if (t.status !== a.status) track.set(a.id, { status: a.status, was: t.status, ticks: 0, at: Date.now() });
+    else if (++t.ticks === 1 && wantsAttention(t.was, t.status) && state.subs.length && await wanted(a, state.settings))
+      push(lang => ({ id: a.id, title: a.title, body: notice(a.status, flatOf(a.sid), lang), badge }));
+  }
+  for (const id of track.keys()) if (!list.some(a => a.id === id)) track.delete(id);
+}
+
+// Whether to send a push per the settings: what to notify about, whether the agent is muted, quiet hours, whether you're at the mac.
+async function wanted(a, s, now = new Date()) {
+  if (!s[a.status === 'blocked' ? 'asked' : 'done'] || s.muted.includes(a.id) || quiet(s.quiet, now)) return false;
+  return s.atMac || s.always.includes(a.id) || await macIdleSec() >= AWAY_SEC;
+}
+function quiet(q, now) { // "23:00-08:00": across midnight too
+  const m = String(q).match(/^(\d\d):(\d\d)-(\d\d):(\d\d)$/);
+  if (!m) return false;
+  const t = now.getHours() * 60 + now.getMinutes(), from = m[1] * 60 + +m[2], to = m[3] * 60 + +m[4];
+  return from <= to ? t >= from && t < to : t >= from || t < to;
+}
+
+// --- access
+// The mac itself (localhost) is let in right away; the phone by a cookie issued for the 6-digit code from the page on the mac.
+// After 5 wrong attempts login is closed until the page on the mac is refreshed: the code can't be brute-forced from the internet.
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const sha = t => crypto.createHash('sha256').update(t).digest('hex');
+
+// 'mac' — the mac itself, 'ok' — a paired phone, 'pair' — code needed, 'deny' — a request from a third-party site
+function access(h, remote, st = state) {
+  if (h.origin && h.origin.replace(/^https?:\/\//, '') !== h.host) return 'deny'; // CSRF
+  const host = (h.host || '').replace(/:\d+$/, '');
+  // check the host name so a foreign site in the mac's browser (DNS rebinding) doesn't pass as localhost;
+  // tunnel requests also come from localhost, but they always have cf-connecting-ip
+  if (LOOPBACK.has(remote) && !h['cf-connecting-ip'] && ['localhost', '127.0.0.1', '[::1]'].includes(host)) return 'mac';
+  return deviceOf(h, st) ? 'ok' : 'pair';
+}
+function deviceOf(h, st = state) {
+  const token = (h.cookie || '').match(/(?:^|;\s*)hp=([\w-]+)/)?.[1];
+  return token ? st.devices.find(d => d.id === sha(token)) : undefined;
+}
+
+let localName = '';
+try { localName = execFileSync('scutil', ['--get', 'LocalHostName'], { encoding: 'utf8' }).trim().toLowerCase(); } catch {}
+// only Wi-Fi and Ethernet (en*): VPN tunnels can have "local" addresses too, but the phone doesn't need them
+const lanIps = () => Object.entries(os.networkInterfaces()).filter(([name]) => /^en\d/.test(name)).flatMap(([, list]) => list)
+  .filter(i => i.family === 'IPv4' && !i.internal && /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(i.address)).map(i => i.address);
+const macHost = () => localName ? `${localName}.local` : lanIps()[0] || 'localhost';
+
+let pairCode, pairFails;
+function newCode() {
+  pairCode = String(crypto.randomInt(1e6)).padStart(6, '0');
+  pairFails = 0;
+  console.log(`Pairing code: ${pairCode.slice(0, 3)} ${pairCode.slice(3)} (also shown at http://localhost:${PORT})`);
+  return pairCode;
+}
+
+// ponytail: anyone who knows the address can lock login with wrong codes; then refresh the page. Per-IP limit — if that starts happening.
+function pair(code, name) {
+  const fail = (ru, en) => E('bad_code', ru, en);
+  if (!pairCode) throw fail('Вход закрыт после 5 неверных попыток. Обнови страницу Herdr на маке — там будет новый код',
+    'Pairing is closed after 5 wrong attempts. Reload the Herdr page on the Mac to get a new code');
+  code = String(code || '').replace(/\D/g, '');
+  if (code.length === 6 && crypto.timingSafeEqual(Buffer.from(code), Buffer.from(pairCode))) {
+    const token = crypto.randomBytes(32).toString('base64url');
+    const dev = { id: sha(token), name: String(name || 'Phone').slice(0, 40), at: Date.now(), seen: Date.now() };
+    state.devices = [...state.devices, dev].slice(-20);
+    save();
+    console.log('Device paired.');
+    newCode(); // the code is single-use: one peeked from the mac's screen is useless afterwards
+    return token;
+  }
+  if (++pairFails >= 5) {
+    pairCode = null;
+    console.log('5 wrong attempts in a row — pairing closed until the Mac page is reloaded.');
+    throw fail('Неверный код. Вход закрыт — обнови страницу Herdr на маке', 'Wrong code. Pairing is closed — reload the Herdr page on the Mac');
+  }
+  throw fail('Неверный код', 'Wrong code');
+}
+
+// The QR is drawn by macOS CoreImage — no libraries. We return a matrix of 0s and 1s, the page renders it as SVG.
+const QR_JXA = `ObjC.import('CoreImage'); ObjC.import('AppKit');
+function run(argv) {
+  const f = $.CIFilter.filterWithName('CIQRCodeGenerator');
+  f.setValueForKey($(argv[0]).dataUsingEncoding($.NSUTF8StringEncoding), 'inputMessage');
+  f.setValueForKey($('M'), 'inputCorrectionLevel');
+  const rep = $.NSBitmapImageRep.alloc.initWithCIImage(f.outputImage), n = rep.pixelsWide, rows = [];
+  for (let y = 0; y < n; y++) { let r = ''; for (let x = 0; x < n; x++) r += rep.colorAtXY(x, y).brightnessComponent < 0.5 ? 1 : 0; rows.push(r); }
+  return rows.join(' ');
+}`;
+const qrs = new Map();
+async function qr(text) {
+  if (!qrs.has(text)) qrs.set(text, (await run('osascript', ['-l', 'JavaScript', '-e', QR_JXA, text])).trim().split(' '));
+  return qrs.get(text);
+}
+
+// --- HTTPS: our own certificate authority. The iPhone trusts it once (a profile in iOS settings),
+// after that the server reissues the certificate itself when the mac's address changes. The CA is constrained to .local names and
+// local networks: even with its key you can't forge a certificate for a real site.
+const CERTS = path.join(DATA, 'certs');
+function certs() {
+  const f = n => path.join(CERTS, n), ssl = (...a) => execFileSync('openssl', a, { cwd: CERTS, stdio: 'pipe' });
+  fs.mkdirSync(CERTS, { recursive: true, mode: 0o700 });
+  if (!fs.existsSync(f('ca.key'))) {
+    fs.writeFileSync(f('ca.cnf'), `[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=Herdr Pocket\n[ca]
+basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash
+nameConstraints=critical,permitted;DNS:local,permitted;DNS:localhost,permitted;IP:10.0.0.0/255.0.0.0,permitted;IP:172.16.0.0/255.240.0.0,permitted;IP:192.168.0.0/255.255.0.0,permitted;IP:127.0.0.0/255.0.0.0\n`);
+    ssl('req', '-x509', '-new', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '3650', '-keyout', 'ca.key', '-out', 'ca.crt', '-config', 'ca.cnf', '-extensions', 'ca');
+    fs.chmodSync(f('ca.key'), 0o600);
+  }
+  const san = [localName && `DNS:${localName}.local`, 'DNS:localhost', 'IP:127.0.0.1', ...lanIps().map(ip => 'IP:' + ip)].filter(Boolean).join(',');
+  const fresh = fs.existsSync(f('leaf.crt')) && fs.existsSync(f('leaf.san')) && fs.readFileSync(f('leaf.san'), 'utf8') === san &&
+    new Date(new crypto.X509Certificate(fs.readFileSync(f('leaf.crt'))).validTo) - Date.now() > 30 * 864e5;
+  if (!fresh) { // iOS accepts server certificates valid for no more than 825 days
+    fs.writeFileSync(f('leaf.cnf'), `[v3]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\nsubjectAltName=${san}\n`);
+    ssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'leaf.key', '-out', 'leaf.csr', '-subj', '/CN=Herdr Pocket');
+    ssl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial', '-sha256', '-days', '800',
+      '-out', 'leaf.crt', '-extfile', 'leaf.cnf', '-extensions', 'v3');
+    fs.chmodSync(f('leaf.key'), 0o600);
+    fs.writeFileSync(f('leaf.san'), san);
+    console.log('Certificate issued for', san);
+  }
+  return { key: fs.readFileSync(f('leaf.key')), cert: fs.readFileSync(f('leaf.crt')), caDer: new crypto.X509Certificate(fs.readFileSync(f('ca.crt'))).raw };
+}
+
+// --- Face ID: this device's passkey (WebAuthn). Until login is confirmed, the API answers "locked".
+const challenges = new Map(); // device id -> { v, at }
+const LOCK_MIN = [1, 5, 15, 60];
+const lockFail = () => E('lock_failed', 'Face ID не подтвердился, попробуй ещё раз', 'Face ID wasn’t confirmed, try again');
+const openFor = dev => { dev.open = Date.now() + (dev.lockMin || 5) * 60000; };
+
+function checkClient(dev, raw, type, host) {
+  const c = JSON.parse(Buffer.from(String(raw), 'base64url')), ch = challenges.get(dev.id);
+  challenges.delete(dev.id);
+  if (c.type !== type || !ch || Date.now() - ch.at > 120000 || c.challenge !== ch.v || c.origin !== `https://${host}`) throw lockFail();
+}
+
+// The Face ID signature — over authenticatorData and sha256(clientDataJSON), with the key the device provided when it was enabled.
+function verifyAssertion(pub, { authData, clientData, sig }, rpId) {
+  const ad = Buffer.from(String(authData), 'base64url'), hash = b => crypto.createHash('sha256').update(b).digest();
+  if (ad.length < 37 || !ad.subarray(0, 32).equals(hash(rpId)) || (ad[32] & 5) !== 5) return false; // our site, user present and verified by face
+  return crypto.verify('sha256', Buffer.concat([ad, hash(Buffer.from(String(clientData), 'base64url'))]),
+    { key: Buffer.from(pub, 'base64url'), format: 'der', type: 'spki' }, Buffer.from(String(sig), 'base64url'));
+}
+
+function lockApi(action, b, dev, host) {
+  if (action === 'challenge') {
+    const v = crypto.randomBytes(32).toString('base64url');
+    challenges.set(dev.id, { v, at: Date.now() });
+    return { challenge: v, credId: dev.key?.id || null };
+  }
+  if (action === 'unlock') {
+    if (!dev.key) return { ok: true };
+    checkClient(dev, b.clientData, 'webauthn.get', host);
+    if (!verifyAssertion(dev.key.pub, b, host.replace(/:\d+$/, ''))) throw lockFail();
+    openFor(dev);
+    return { ok: true };
+  }
+  // enabling, disabling and changing the timeout only from an unlocked app
+  if (dev.key && !(dev.open > Date.now())) throw E('locked', 'Herdr заблокирован', 'Herdr is locked');
+  if (action === 'enable') {
+    checkClient(dev, b.clientData, 'webauthn.create', host);
+    crypto.createPublicKey({ key: Buffer.from(String(b.pub), 'base64url'), format: 'der', type: 'spki' }); // the key parses
+    dev.key = { id: String(b.id), pub: String(b.pub) };
+    openFor(dev);
+  } else if (action === 'disable') delete dev.key;
+  else if (action === 'timeout' && LOCK_MIN.includes(b.min)) { dev.lockMin = b.min; if (dev.key) openFor(dev); }
+  else throw E('not_found', 'Не найдено', 'Not found');
+  save();
+  return { ok: true };
+}
+
+// --- mac: battery and tunnel, for the "Mac online" line and settings
+let macInfo = { at: 0 }, tunnelUp = false;
+async function mac() {
+  if (Date.now() - macInfo.at > 30000) {
+    const out = await run('pmset', ['-g', 'batt']).catch(() => ''), m = out.match(/(\d+)%;\s*([^;]+)/);
+    macInfo = { at: Date.now(), battery: m ? +m[1] : null, charging: m?.[2].trim() === 'charging', power: out.includes("'AC Power'") };
+  }
+  const { battery, charging, power } = macInfo;
+  return { battery, charging, power, host: PUBLIC_HOST || macHost(), tunnel: PUBLIC_HOST ? (tunnelUp ? 'ok' : 'down') : null };
+}
+
+function setSettings(b) {
+  const s = state.settings, ids = v => Array.isArray(v) && v.length <= 200 && v.every(x => /^[\w:-]{1,40}$/.test(x));
+  for (const k of ['done', 'asked', 'atMac']) if (typeof b[k] === 'boolean') s[k] = b[k];
+  if (typeof b.quiet === 'string' && /^(\d\d:\d\d-\d\d:\d\d)?$/.test(b.quiet)) s.quiet = b.quiet;
+  for (const k of ['muted', 'always']) if (ids(b[k])) s[k] = b[k];
+  save();
+}
+
+// --- new agent
+// Recent projects: folders where agents are working now and where Claude Code ran recently.
+async function projects() {
+  const dirs = new Map((await herdr('agent', 'list')).agents.map(a => [a.cwd, Date.now()]));
+  for (const d of fs.existsSync(PROJECTS) ? fs.readdirSync(PROJECTS) : []) {
+    const newest = fs.readdirSync(path.join(PROJECTS, d)).filter(f => f.endsWith('.jsonl'))
+      .map(f => [path.join(PROJECTS, d, f), fs.statSync(path.join(PROJECTS, d, f)).mtimeMs]).sort((x, y) => y[1] - x[1])[0];
+    const cwd = newest && readRange(newest[0], 0, 65536).toString('utf8').match(/"cwd":("(?:[^"\\]|\\.)*")/)?.[1];
+    if (cwd && !dirs.has(JSON.parse(cwd))) dirs.set(JSON.parse(cwd), newest[1]);
+  }
+  return [...dirs].filter(([d]) => fs.existsSync(d) && !/^\/(private\/)?(tmp|var\/folders)\//.test(d)).sort((x, y) => y[1] - x[1]).slice(0, 8).map(([d]) => d);
+}
+
+// A tab in this project's workspace (or a new workspace), with an agent running the task in it.
+async function startAgent({ cwd, kind, task, plan, notify }) {
+  const bad = (ru, en) => E('bad_request', ru, en);
+  if (!['claude', 'codex'].includes(kind)) throw bad('Неизвестный агент', 'Unknown agent');
+  const dir = path.resolve(String(cwd || '').replace(/^~(?=\/|$)/, os.homedir()));
+  if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw bad(`Нет такой папки: ${dir}`, `No such folder: ${dir}`);
+  task = String(task || '').trim().replace(/\s*\n\s*/g, ' ').slice(0, 8000); // the task goes on the command line — as a single line
+  // the herdr name is lowercase Latin; the app shows the title the agent sets itself anyway
+  const name = `${path.basename(dir).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z]+/, '').slice(0, 24) || 'agent'}-${crypto.randomBytes(2).toString('hex')}`;
+  const same = (await herdr('agent', 'list')).agents.find(a => a.cwd === dir);
+  const r = same ? await herdr('tab', 'create', '--workspace', same.workspace_id, '--cwd', dir, '--label', path.basename(dir), '--no-focus')
+    : await herdr('workspace', 'create', '--cwd', dir, '--label', path.basename(dir), '--no-focus');
+  const pane = r.root_pane?.pane_id || r.pane?.pane_id;
+  const args = [...(kind === 'claude' && plan ? ['--permission-mode', 'plan'] : []), ...(task ? [task] : [])];
+  try {
+    await herdr('agent', 'start', name, '--kind', kind, '--pane', pane, '--timeout', '60000', ...(args.length ? ['--', ...args] : []));
+  } catch (e) {
+    if (e.code !== 'agent_not_ready') { // waiting for an answer at startup (e.g. whether to trust the folder) — the card will show it
+      await herdr('pane', 'close', pane).catch(() => {}); // don't leave an empty tab behind
+      throw e;
+    }
+  }
+  if (notify) { state.settings.always.push(pane); save(); }
+  return pane;
+}
+
+// --- photos from the phone are saved on the mac and the agent gets the path: Claude Code reads images by path.
+const UPLOADS = path.join(DATA, 'uploads'), IMAGE = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/heic': 'heic', 'image/webp': 'webp' };
+async function upload(req) {
+  const ext = IMAGE[req.headers['content-type']];
+  if (!ext) throw E('bad_type', 'Можно отправить только фото', 'Only photos can be sent');
+  fs.mkdirSync(UPLOADS, { recursive: true, mode: 0o700 });
+  const file = path.join(UPLOADS, `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(4).toString('hex')}.${ext}`);
+  fs.writeFileSync(file, await readBuf(req, 20 << 20), { mode: 0o600 });
+  return file;
+}
+
+// --- HTTP
+const TYPES ={ html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', png: 'image/png', webmanifest: 'application/manifest+json' };
+const CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'"; // blob: — previews of attached photos
+let creds;
+
+const readBuf = (req, max) => new Promise((resolve, reject) => {
+  const parts = [];
+  let n = 0;
+  req.on('data', c => { n += c.length; if (n > max) req.destroy(E('too_large', 'Слишком большой запрос', 'Request too large')); else parts.push(c); })
+    .on('end', () => resolve(Buffer.concat(parts))).on('error', reject);
+});
+const readBody = async req => (await readBuf(req, 1e6)).toString('utf8');
+
+// An error with a message in both languages: the client gets the one it asked for.
+const E = (code, ru, en) => Object.assign(new Error(en), { code, ru });
+
+async function handle(req, res) {
+  // Russian for Russian phones (or when chosen in settings), English for everyone else
+  const lang = /^ru/i.test(req.headers['x-lang'] || req.headers['accept-language'] || '') ? 'ru' : 'en', T = (ru, en) => lang === 'ru' ? ru : en;
+  const tls = !!req.socket.encrypted;
+  const send = (code, body, type = 'application/json') => {
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+    const gz = /json|text|manifest/.test(type) && /gzip/.test(req.headers['accept-encoding'] || '');
+    res.writeHead(code, {
+      'Content-Type': type, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
+      // the setup page (http) checks whether https is already working on the mac
+      'Content-Security-Policy': CSP + (tls ? '' : "; connect-src 'self' https:"),
+      ...(gz && { 'Content-Encoding': 'gzip' }),
+    });
+    res.end(gz ? zlib.gzipSync(buf) : buf);
+  };
+  // Cloudflare also lets http:// through — redirect to https, otherwise the login code would travel in plain text
+  if (PUBLIC_HOST && /"scheme":"http"/.test(req.headers['cf-visitor'] || '')) {
+    res.writeHead(301, { Location: `https://${PUBLIC_HOST}${req.url}` });
+    return res.end();
+  }
+  try {
+    const url = new URL(req.url, 'http://x'), p = decodeURIComponent(url.pathname);
+    const acc = access(req.headers, req.socket.remoteAddress), dev = acc === 'ok' ? deviceOf(req.headers) : null;
+    if (dev && dev.lang !== lang) { dev.lang = lang; dirty = true; } // pushes go out in the device's language
+    if (acc === 'deny') return send(403, { error: T('Доступ закрыт', 'Access denied') });
+    if (p.startsWith('/api/')) {
+      // over unencrypted Wi-Fi, serve only the setup page and the certificate
+      if (!tls && acc !== 'mac') return send(403, { error: T('Открой Herdr по https', 'Open Herdr over https'), code: 'need_https' });
+      if (acc === 'pair' && p !== '/api/pair') return send(401, { error: T('Нужен код с мака', 'The code from the Mac is needed'), code: 'unpaired' });
+      if (dev) {
+        dev.seen = Date.now();
+        dirty = true;
+        // with Face ID: while the app is in use, the session is extended; idle longer than lockMin — Face ID required
+        if (dev.key && !p.startsWith('/api/lock/')) {
+          if (!(dev.open > Date.now())) return send(423, { error: T('Herdr заблокирован', 'Herdr is locked'), code: 'locked' });
+          openFor(dev);
+        }
+      }
+    }
+    const m = p.match(/^\/api\/agents\/([A-Za-z0-9][\w:-]*)(?:\/(prompt|keys|answer|rename|close))?$/);
+
+    if (req.method === 'GET') {
+      if (p === '/api/agents') return send(200, { agents: await agents(lang), mac: await mac() });
+      if (m && !m[2]) return send(200, await detail(m[1], url.searchParams.get('mv'), Math.min(MAX_FLAT, +url.searchParams.get('n') || BLOCKS), lang));
+      if (p === '/api/settings') return send(200, state.settings);
+      if (p === '/api/devices') return send(200, state.devices.map(d =>
+        ({ id: d.id.slice(0, 16), name: d.name, at: d.at, seen: d.seen, me: d === dev, lock: !!d.key, lockMin: d.lockMin || 5 })));
+      if (p === '/api/projects') return send(200, await projects());
+      const up = p.match(/^\/api\/uploads\/([\w-]+\.(jpg|png|heic|webp))$/); // photos from the conversation
+      if (up && fs.existsSync(path.join(UPLOADS, up[1]))) return send(200, fs.readFileSync(path.join(UPLOADS, up[1])), `image/${up[2] === 'jpg' ? 'jpeg' : up[2]}`);
+      if (p === '/api/push/key') return send(200, { key: vapidPub });
+      if (p === '/api/setup') {
+        if (acc !== 'mac') return send(403, { error: T('Только с мака', 'Mac only') });
+        if (!pairCode && url.searchParams.has('renew')) newCode(); // the page on the mac was refreshed — login is open again
+        const setupUrl = PUBLIC_HOST ? `https://${PUBLIC_HOST}` : `http://${macHost()}:${PORT}`;
+        return send(200, { code: pairCode, url: setupUrl, qr: await qr(setupUrl).catch(() => null) });
+      }
+      if (p === '/ca.cer') return send(200, creds.caDer, 'application/x-x509-ca-cert');
+      const name = p === '/' ? 'index.html' : path.basename(p), file = path.join(PUB, name);
+      if (p.startsWith('/api/') || !fs.existsSync(file)) return send(404, { error: T('Не найдено', 'Not found') });
+      return send(200, fs.readFileSync(file), TYPES[name.split('.').pop()] || 'application/octet-stream');
+    }
+
+    if (req.method !== 'POST') return send(405, { error: T('Метод не поддерживается', 'Method not allowed') });
+    if (p === '/api/upload') return send(200, { path: await upload(req) });
+    if (!/^application\/json/.test(req.headers['content-type'] || '')) return send(415, { error: T('Нужен JSON', 'JSON expected') });
+    const body = JSON.parse(await readBody(req));
+    if (p === '/api/pair') {
+      res.setHeader('Set-Cookie', `hp=${pair(body.code, body.name)}; Max-Age=34560000; Path=/; HttpOnly; Secure; SameSite=Strict`);
+    } else if (p.startsWith('/api/lock/')) {
+      if (!dev) return send(403, { error: T('Face ID — только на телефоне', 'Face ID is for phones only') });
+      return send(200, lockApi(p.slice(10), body, dev, req.headers.host || ''));
+    } else if (p === '/api/clientlog') {
+      console.error('error on device:', String(body.m).slice(0, 600), '|', String(req.headers['user-agent']).slice(0, 120));
+    } else if (p === '/api/settings') {
+      setSettings(body);
+    } else if (p === '/api/devices/remove') {
+      state.devices = state.devices.filter(d => d.id.slice(0, 16) !== body.id);
+      save();
+    } else if (p === '/api/agents/new') {
+      return send(200, { id: await startAgent(body) });
+    } else if (m?.[2] === 'prompt') {
+      if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > 20000) return send(400, { error: T('Пустое или слишком длинное сообщение', 'Empty or too long message') });
+      await prompt(m[1], body.text);
+    } else if (m?.[2] === 'answer') {
+      if (!/^[1-9]$/.test(body.n) || typeof body.text !== 'string' || !body.text.trim() || body.text.length > 5000) return send(400, { error: T('Пустой ответ', 'Empty answer') });
+      await answer(m[1], body.n, body.text.trim());
+    } else if (m?.[2] === 'rename') { // empty name — revert to the title the agent sets
+      const name = String(body.name || '').trim().slice(0, 60), term = (await herdr('agent', 'get', m[1])).agent.terminal_id;
+      if (name) state.names[term] = name; else delete state.names[term];
+      save();
+    } else if (m?.[2] === 'close') {
+      const term = (await herdr('agent', 'get', m[1])).agent.terminal_id;
+      await herdr('pane', 'close', m[1]);
+      delete state.names[term];
+      for (const k of ['muted', 'always']) state.settings[k] = state.settings[k].filter(x => x !== m[1]);
+      save();
+    } else if (m?.[2] === 'keys') {
+      if (!Array.isArray(body.keys) || !body.keys.length || !body.keys.every(k => KEYS.has(k))) return send(400, { error: T('Неизвестная клавиша', 'Unknown key') });
+      await herdr('agent', 'send-keys', m[1], ...body.keys);
+    } else if (p === '/api/push/subscribe') {
+      const sub = { endpoint: String(body.endpoint), keys: { p256dh: String(body.keys?.p256dh), auth: String(body.keys?.auth) }, dev: dev?.id, lang };
+      if (new URL(sub.endpoint).protocol !== 'https:' || Buffer.from(sub.keys.p256dh, 'base64url').length !== 65)
+        return send(400, { error: T('Некорректная подписка', 'Invalid subscription') });
+      // send a test notification right away: if Apple rejects it, the phone finds out now, not when the agent finishes
+      const err = await sendPush(sub, { title: T('Уведомления включены', 'Notifications on'),
+        body: T('Напишу, когда агент закончит или задаст вопрос', 'I’ll let you know when an agent finishes or asks something') });
+      if (err) return send(502, { error: T(`Сервис уведомлений не принял: ${err}`, `The push service rejected it: ${err}`), code: 'push_failed' });
+      state.subs = [...state.subs.filter(s => s.endpoint !== sub.endpoint), sub];
+      save();
+    } else if (p === '/api/push/unsubscribe') {
+      state.subs = state.subs.filter(s => s.endpoint !== body.endpoint);
+      save();
+    } else return send(404, { error: T('Не найдено', 'Not found') });
+    send(200, { ok: true });
+  } catch (e) {
+    send(typeof e.code === 'string' && !e.code.startsWith('E') ? 409 : 500, { error: lang === 'ru' && e.ru || e.message, code: e.code });
+  }
+}
+
+function main() {
+  creds = certs();
+  const tlsServer = https.createServer({ key: creds.key, cert: creds.cert }, handle);
+  tlsServer.listen(TLS_PORT);
+  http.createServer(handle).listen(PORT, () => {
+    console.log(`Herdr Pocket: http://localhost:${PORT} · phone: http://${macHost()}:${PORT}`);
+    newCode();
+  });
+  // the mac's address changed — reissue the certificate without a restart
+  setInterval(() => {
+    try { creds = certs(); tlsServer.setSecureContext({ key: creds.key, cert: creds.cert }); } catch (e) { console.error(e.message); }
+    if (dirty) { dirty = false; save(); }
+  }, 60000);
+  // ponytail: phone photos older than two weeks are deleted on server start
+  for (const f of fs.existsSync(UPLOADS) ? fs.readdirSync(UPLOADS) : [])
+    if (Date.now() - fs.statSync(path.join(UPLOADS, f)).mtimeMs > 14 * 864e5) fs.rmSync(path.join(UPLOADS, f), { force: true });
+  setInterval(watch, 3000);
+  // While the server runs, the mac on power doesn't sleep: otherwise the phone has nothing to connect to.
+  spawn('caffeinate', ['-s', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => {});
+  // Access from anywhere: cloudflared keeps an outbound connection to Cloudflare and serves our https through it.
+  // It verifies the certificate with our own CA; if it crashes, restart it.
+  if (PUBLIC_HOST) (function tunnel() {
+    tunnelUp = true;
+    spawn(CLOUDFLARED, ['tunnel', '--no-autoupdate', 'run', '--url', `https://localhost:${TLS_PORT}`,
+      '--origin-ca-pool', path.join(CERTS, 'ca.crt'), 'herdr-pocket'], { stdio: 'inherit' })
+      .on('error', e => { tunnelUp = false; console.error('cloudflared failed to start:', e.message); })
+      .on('exit', code => { tunnelUp = false; console.error(`cloudflared exited (${code}), restarting`); setTimeout(tunnel, 10000); });
+  })();
+}
+
+// --- autostart (launchd). The app is copied into DATA: a background process can't read from ~/Documents.
+const which = cmd => { try { return execFileSync('which', [cmd], { encoding: 'utf8' }).trim(); } catch { return ''; } };
+function service(cmd, host) {
+  const LABEL = 'dev.herdr-pocket', domain = `gui/${process.getuid()}`;
+  const plist = path.join(os.homedir(), 'Library', 'LaunchAgents', LABEL + '.plist');
+  const log = path.join(os.homedir(), 'Library', 'Logs', 'herdr-pocket.log');
+  const herdrBin = which('herdr');
+  if (cmd !== 'uninstall' && !herdrBin) return console.error('herdr not found. Install it (https://herdr.dev) and try again.');
+  try { execFileSync('launchctl', ['bootout', `${domain}/${LABEL}`], { stdio: 'ignore' }); } catch {}
+  // the tunnel address and env vars are kept in the state (updating via git pull doesn't lose them);
+  // written once the old server is stopped: otherwise it would overwrite the file with its own copy
+  const s = fs.existsSync(STATE_FILE) ? JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) : {};
+  if (host !== undefined) s.publicHost = host;
+  s.env ||= {};
+  for (const k of ['PORT', 'AWAY_SEC', 'VAPID_SUBJECT']) if (process.env[k] !== undefined) { s.env[k] = process.env[k]; if (!s.env[k]) delete s.env[k]; }
+  fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2), { mode: 0o600 });
+  if (cmd === 'uninstall') {
+    fs.rmSync(plist, { force: true });
+    return console.log('Removed from launchd, the server is stopped.');
+  }
+  const app = path.join(DATA, 'app');
+  if (path.resolve(__dirname) !== app) {
+    fs.rmSync(app, { recursive: true, force: true });
+    fs.cpSync(PUB, path.join(app, 'public'), { recursive: true });
+    fs.copyFileSync(__filename, path.join(app, 'server.js'));
+  }
+  const env = { HERDR_BIN: herdrBin, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...s.env };
+  const tunnelHost = s.publicHost;
+  if (tunnelHost) env.CLOUDFLARED_BIN = which('cloudflared');
+  const str = s => `<string>${String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')}</string>`;
+  fs.mkdirSync(path.dirname(plist), { recursive: true });
+  fs.writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key>${str(LABEL)}
+  <key>ProgramArguments</key><array>${str(process.execPath)}${str(path.join(app, 'server.js'))}</array>
+  <key>WorkingDirectory</key>${str(app)}
+  <key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${k}</key>${str(v)}`).join('')}</dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key>${str(log)}
+  <key>StandardErrorPath</key>${str(log)}
+</dict></plist>
+`);
+  for (let i = 0; ; i++) { // launchd doesn't always unload the old version in time — give it a second
+    try { execFileSync('launchctl', ['bootstrap', domain, plist], { stdio: 'pipe' }); break; } catch (e) {
+      if (i === 3) throw e;
+      execFileSync('sleep', ['1']);
+    }
+  }
+  console.log(`Done: the server is running and starts at login.\nOpen http://localhost:${PORT}. Log: ${log}`
+    + (tunnelHost ? `\nFrom anywhere: https://${tunnelHost}` : ''));
+}
+
+// One-time: Cloudflare login (browser, pick a domain → Authorize), the "herdr-pocket" tunnel, an address pointing to it, autostart.
+function tunnel(host) {
+  if (host === 'off') return service('install', '');
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(host || '')) return console.error('Give an address: node server.js tunnel herdr.example.com (or off)');
+  if (!which('cloudflared')) return console.error('cloudflared is required: brew install cloudflared');
+  const cf = (...a) => execFileSync('cloudflared', a, { stdio: 'inherit' });
+  if (!fs.existsSync(path.join(os.homedir(), '.cloudflared', 'cert.pem'))) cf('tunnel', 'login');
+  try { execFileSync('cloudflared', ['tunnel', 'info', 'herdr-pocket'], { stdio: 'ignore' }); } catch { cf('tunnel', 'create', 'herdr-pocket'); }
+  cf('tunnel', 'route', 'dns', '--overwrite-dns', 'herdr-pocket', host);
+  service('install', host.toLowerCase());
+}
+
+if (require.main === module) {
+  const [cmd, arg] = process.argv.slice(2);
+  if (cmd === 'tunnel') tunnel(arg);
+  else if (cmd === 'install') service(cmd, process.env.PUBLIC_HOST); // PUBLIC_HOST= — as before, also remembered
+  else if (cmd === 'uninstall') service(cmd);
+  else if (cmd) console.error('Commands: install, uninstall, tunnel <address>|off. No command runs the server in the terminal.');
+  else main();
+}
+
+module.exports = { access, pair, newCode, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion,
+  wantsAttention, vapidAuth, vapidPub, encrypt, notice, toolLabel };

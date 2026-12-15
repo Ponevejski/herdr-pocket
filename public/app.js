@@ -1,0 +1,837 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const { esc, md, ansi, tidy } = R;
+const dark = matchMedia('(prefers-color-scheme: dark)');
+const touch = matchMedia('(pointer: coarse)');
+const wide = matchMedia('(min-width: 900px)'); // iPad and wide windows: list and chat side by side
+const SCREEN_TAIL = 28; // how many terminal lines to show under the chat when the agent is waiting but there's no card
+const POLL_MS = 1500, PAGE = 60;
+const IS_MAC = ['localhost', '127.0.0.1'].includes(location.hostname);
+const SETUP = location.protocol === 'http:' && !IS_MAC; // phone came over http — certificate first
+const LAN = /\.local$|^\d/.test(location.hostname);   // otherwise — via Cloudflare Tunnel
+const STANDALONE = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const UA = navigator.userAgent;
+const DEVICE = /iPhone/.test(UA) ? 'iPhone' : /iPad/.test(UA) || (/Macintosh/.test(UA) && navigator.maxTouchPoints > 1) ? 'iPad'
+  : /Android/.test(UA) ? 'Android' : /Macintosh/.test(UA) ? 'Mac' : 'Browser';
+
+// ---------- what the device itself remembers: appearance, language, quick replies, seen agents ----------
+const local = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) ?? def; } catch { return def; } };
+const keep = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const seen = local('seen', {}); // agent -> status seq I've already seen
+const markSeen = (id, seq) => { if (seen[id] !== seq) { seen[id] = seq; keep('seen', seen); } };
+const ui = { theme: 'auto', accent: 'orange', size: 2, compact: false, lang: 'auto', quick: null, ...local('ui', {}) };
+const saveUi = () => { keep('ui', ui); applyUi(); };
+
+// ---------- language: chosen in settings, otherwise the phone's (Russian or English) ----------
+const lang = () => ['ru', 'en'].includes(ui.lang) ? ui.lang : /^ru/i.test(navigator.language || '') ? 'ru' : 'en';
+let L = I18N[lang()];
+const t = (k, ...a) => { const v = L[k] ?? I18N.en[k] ?? k; return typeof v === 'function' ? v(...a) : v; };
+const quick = () => ui.quick || t('quickDefault'); // until edited, the default replies follow the language
+function applyLang() {
+  L = I18N[lang()];
+  document.documentElement.lang = lang();
+  for (const el of document.querySelectorAll('[data-t]')) el.textContent = t(el.dataset.t);
+  for (const el of document.querySelectorAll('[data-t-html]')) el.innerHTML = t(el.dataset.tHtml);
+  for (const el of document.querySelectorAll('[data-t-ph]')) el.placeholder = t(el.dataset.tPh);
+  for (const el of document.querySelectorAll('[data-t-aria]')) el.setAttribute('aria-label', t(el.dataset.tAria));
+  $('feed').dataset.empty = t('pickAgent');
+}
+
+let view = 'list';   // list | chat | settings | new
+let cur = null;      // id of the open agent
+let shown = null;    // whose conversation is in the DOM now: going back to the list, it slides away with the screen
+let fromList = false, routed = false;
+let mode = 'chat';   // chat | screen
+let agent = null;    // latest server response for the open agent
+let msgs = null;     // the conversation; null — there is none, show only the screen
+let mv = '', limit = PAGE, keepBottom = null;
+let pending = [];    // sent messages that aren't in the conversation yet
+let known = [], lastList = null, mac = null, filter = 'all';
+let busy = false, again = false, lost = false, unpaired = false, locked = false, inBrowser = false;
+let settings = null, devices = [], me = null;
+
+async function api(path, body, { raw, timeout = 15000 } = {}) {
+  const post = body !== undefined;
+  const r = await fetch('/api/' + path, {
+    signal: AbortSignal.timeout(timeout),
+    // the server answers (errors, notes in the list) in our language
+    headers: { 'X-Lang': lang(), ...(post && { 'Content-Type': raw ? body.type || 'image/jpeg' : 'application/json' }) },
+    ...(post && { method: 'POST', body: raw ? body : JSON.stringify(body) }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (r.ok) return j;
+  // every server response has a code; without one there's no connection (or Cloudflare couldn't reach the mac)
+  const e = Object.assign(new Error(j.error || t('error', r.status)), { code: j.code || 'http' });
+  if (e.code === 'locked' && !locked) { locked = true; show(); }
+  if (e.code === 'unpaired' && !unpaired) { unpaired = true; show(); }
+  throw e;
+}
+const fail = (e, offline = t('noConnection')) => { if (e.code !== 'locked' && e.code !== 'unpaired') banner(e.code !== 'http' ? e.message : offline); };
+
+let bannerTimer;
+function banner(text, sticky) {
+  clearTimeout(bannerTimer);
+  $('banner').textContent = text || '';
+  $('banner').hidden = !text;
+  if (text && !sticky) bannerTimer = setTimeout(() => { $('banner').hidden = true; }, 4000);
+}
+const sw = (el, on) => el.setAttribute('aria-checked', !!on);
+const isOn = id => $(id).getAttribute('aria-checked') === 'true';
+
+// ---------- appearance ----------
+const ACCENTS = { orange: ['#e8794f', '#b84d26'], blue: ['#4d8dff', '#2463d6'], green: ['#34c26b', '#157a40'], purple: ['#a98bff', '#6b4fd8'], pink: ['#ff6fae', '#c2185b'] };
+const SIZES = [0.88, 0.94, 1, 1.08, 1.18];
+const isDark = () => ui.theme === 'dark' || (ui.theme === 'auto' && dark.matches);
+function applyUi() {
+  const root = document.documentElement, d = isDark(), a = ACCENTS[ui.accent] || ACCENTS.orange;
+  if (ui.theme === 'auto') delete root.dataset.theme; else root.dataset.theme = ui.theme;
+  root.style.setProperty('--accent', a[d ? 0 : 1]);
+  root.style.setProperty('--on-accent', d ? '#1b0f0a' : '#fff');
+  root.style.setProperty('--scale', SIZES[ui.size] ?? 1);
+  $('app').classList.toggle('compact', !!ui.compact);
+  document.querySelectorAll('meta[name=theme-color]').forEach(m => { m.content = d ? '#000000' : '#f2f2f7'; m.removeAttribute('media'); });
+  if (agent) renderAgent(); // terminal colors depend on the theme
+}
+dark.addEventListener('change', () => { applyUi(); if (view === 'settings') renderUiSettings(); });
+
+const svg = (d, w = 16, sw = 2, cls = '') => `<svg${cls && ` class="${cls}"`} width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const ICON = {
+  tool: svg('<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/>'),
+  edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
+  chev: svg('<path d="M9 18l6-6-6-6"/>', 16, 2.4, 'chev'),
+  phone: svg('<rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18.5h2"/>', 20, 1.8),
+  ipad: svg('<rect x="4" y="2" width="16" height="20" rx="2.5"/><path d="M11 18.5h2"/>', 20, 1.8),
+  mac: svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/>', 20, 1.8),
+};
+
+// ---------- list ----------
+function ago(at) {
+  if (!at) return '';
+  const m = Math.floor((Date.now() - at) / 60000), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  return m < 1 ? t('now') : m < 60 ? t('min', m) : h < 24 ? t('hours', h) : d === 1 ? t('yesterday') : t('days', d);
+}
+const initials = p => { const w = String(p).split(/[^\p{L}\p{N}]+/u).filter(Boolean); return (w.length > 1 ? w[0][0] + w[1][0] : (w[0] || '?').slice(0, 2)).toUpperCase(); };
+const hue = p => [...String(p)].reduce((h, c) => (h * 31 + c.codePointAt(0)) % 360, 17);
+const avatar = project => `<span class="av" style="--h:${hue(project)}"><svg viewBox="0 0 52 52" aria-hidden="true">`
+  + `<circle class="ring bg" cx="26" cy="26" r="24"/><circle class="ring" cx="26" cy="26" r="24"/></svg><b>${esc(initials(project))}</b></span>`;
+const tilde = p => p.replace(/^\/Users\/[^/]+/, '~');
+
+// a done agent that's already been opened is "seen": it no longer needs attention
+const line = a => a.st === 'blocked' ? a.note
+  : a.st === 'done' || a.st === 'seen' ? (a.generic ? t('lineDone') : t('lineDoneSaid', a.note))
+  : a.st === 'working' ? (a.doing ? t('lineNow', a.doing) : t('lineWorking'))
+  : a.st === 'idle' ? t('lineIdle') : t('lineUnknown');
+const row = a => `<a class="row ${esc(a.st)}" href="#/a/${encodeURIComponent(a.id)}"${a.id === cur ? ' aria-current="page"' : ''}>${avatar(a.project)}`
+  + `<span class="tx"><span class="t1"><b>${esc(a.title)}</b><small>${esc(ago(a.since))}</small></span><span class="t2">${esc(line(a))}</span></span></a>`;
+const ORDER = ['blocked', 'done', 'working', 'seen', 'idle', 'unknown'];
+let listHtml = '';
+function renderList(d) {
+  lastList = d;
+  known = d.agents;
+  mac = d.mac;
+  const list = known.map(a => ({ ...a, st: a.status === 'done' && seen[a.id] === a.seq ? 'seen' : a.status }))
+    .sort((x, y) => ORDER.indexOf(x.st) - ORDER.indexOf(y.st) || (y.since || 0) - (x.since || 0));
+  const waiting = list.filter(a => a.st === 'blocked' || a.st === 'done'), working = list.filter(a => a.st === 'working');
+  const pick = filter === 'wait' ? waiting : filter === 'work' ? working : list;
+  const top = filter === 'all' ? waiting : [], groups = new Map();
+  for (const a of pick) if (!top.includes(a)) groups.set(a.project, [...groups.get(a.project) || [], a]);
+  const sec = (title, items, count) => `<div class="sec"><h3><span>${esc(title)}</span>${count ? `<span>${items.length}</span>` : ''}</h3>`
+    + `<div class="rows">${items.map(row).join('')}</div></div>`;
+  const html = (top.length ? sec(t('waitingForYou'), top) : '') + [...groups].map(([p, items]) => sec(p, items, true)).join('');
+  if (html !== listHtml) $('groups').innerHTML = listHtml = html; // don't touch the DOM needlessly: otherwise a tap lands on a re-created element
+  const chips = [['all', t('filterAll', list.length)], ['wait', t('filterWait', waiting.length)], ['work', t('filterWork', working.length)]]
+    .map(([f, label]) => `<button class="chip" data-f="${f}" aria-pressed="${filter === f}">${label}</button>`).join('');
+  if ($('filters')._html !== chips) $('filters').innerHTML = $('filters')._html = chips;
+  $('filters').hidden = !list.length;
+  $('empty').hidden = !!pick.length;
+  $('empty').textContent = list.length ? t('emptyFilter') : t('noAgents');
+  macLine();
+  badge(waiting.length);
+}
+$('filters').addEventListener('click', e => { const f = e.target.closest('.chip')?.dataset.f; if (f && lastList) { filter = f; renderList(lastList); } });
+
+const power = m => [m.battery != null && `${m.battery}%`, m.charging ? t('charging') : m.power ? t('onPower') : m.battery != null && t('onBattery')].filter(Boolean).join(' · ');
+function macLine() {
+  const text = lost ? (LAN ? t('macLostLan') : t('macLost')) : mac ? [t('macOnline'), power(mac)].filter(Boolean).join(' · ') : '';
+  $('macLine').classList.toggle('off', lost);
+  $('macLine').classList.toggle('none', !text);
+  $('macLine').lastChild.textContent = text;
+}
+
+// The icon badge is how many agents need attention. iOS shows it when notifications are allowed.
+function badge(n) {
+  if (IS_MAC || !('setAppBadge' in navigator)) return;
+  (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {});
+}
+
+// ---------- agent ----------
+function blockHtml(g) {
+  if (g.role === 'assistant') return md(g.text);
+  if (g.role === 'stop') return esc(t('interrupted')); // Esc in the terminal or on the phone
+  if (g.role === 'tool') {
+    const n = g.items.length;
+    return `<details><summary>${ICON.tool}<span>${esc(g.items[n - 1])}</span>${n > 1 ? `<em>${esc(t('more', n - 1))}</em>${ICON.chev}` : ''}</summary>`
+      + (n > 1 ? `<div class="items">${g.items.map(s => `<div>${esc(s)}</div>`).join('')}</div>` : '') + '</details>';
+  }
+  if (g.role === 'edit') return `<details><summary>${ICON.edit}<span>${esc(g.file.split('/').slice(-2).join('/'))}</span>`
+    + `<em class="add">+${g.add}</em><em class="del">−${g.del}</em>${ICON.chev}</summary><div class="diff">`
+    + g.lines.map(([k, s]) => `<div class="dl ${{ '+': 'a', '-': 'd', '…': 'g' }[k] || ''}">${k === '…' ? '⋯' : esc(`${k} ${s}`)}</div>`).join('')
+    + '</div></details>';
+  // your own photos show as images, like in a messenger
+  return esc(g.text).replace(/\[(?:Фото|Photo): [^\]\n]*\/uploads\/([\w-]+\.(?:jpg|png|heic|webp))\]/g, `<img class="uimg" src="/api/uploads/$1" alt="${esc(t('photo'))}">`);
+}
+const groups = () => [...msgs, ...pending.map(p => ({ id: 'p' + p.at, role: 'user pending', text: p.text }))]
+  .map(g => ({ key: g.id, cls: 'm ' + (g.role === 'stop' ? 'note' : g.role), html: blockHtml(g) }));
+
+// Update only the blocks that changed: text selection and expanded blocks survive polling.
+function renderMsgs() {
+  const box = $('msgs'), old = new Map([...box.children].map(el => [el.dataset.key, el]));
+  let prev = null;
+  for (const g of groups()) {
+    let el = old.get(g.key);
+    if (el) old.delete(g.key);
+    else { el = document.createElement('div'); el.dataset.key = g.key; }
+    if (el._html !== g.html) el.innerHTML = el._html = g.html;
+    el.className = g.cls;
+    const at = prev ? prev.nextSibling : box.firstChild;
+    if (el !== at) box.insertBefore(el, at);
+    prev = el;
+  }
+  old.forEach(el => el.remove());
+}
+
+// An agent's question or permission request is shown as a card with buttons. The server scraped the options from the terminal screen.
+function renderCard(d) {
+  const el = $('card'), key = d ? lang() + JSON.stringify(d) : '';
+  el.hidden = !d;
+  if (el._key === key) return; // don't redraw needlessly: otherwise a typed custom answer would be lost
+  el._key = key;
+  el._d = d;
+  if (!d) { el.innerHTML = ''; return; }
+  const yes = /^(Yes|Да)\b/i, no = /^(No|Нет)\b/i, rec = /\s*\(Recommended\)\s*$/i;
+  const step = d.step ? t('question', d.step.n, d.step.of) : d.header;
+  el.innerHTML = (step ? `<div class="qstep">${esc(step)}</div>` : '')
+    + (d.body.length ? `<pre class="qbody">${esc(d.body.join('\n'))}</pre>` : '')
+    + `<h2>${esc(d.title || t('waitingAnswer'))}</h2><div class="qopts">`
+    + d.options.map((o, i) => o.custom ? '' : `<button class="opt${i === 0 && yes.test(o.label) ? ' primary' : no.test(o.label) ? ' no' : ''}" data-i="${i}">`
+      + `<b>${esc(o.label.replace(rec, ''))}${rec.test(o.label) ? `<span class="rec">${esc(t('recommended'))}</span>` : ''}</b>`
+      + (o.desc ? `<small>${esc(o.desc)}</small>` : '') + '</button>').join('') + '</div>'
+    + (d.options.some(o => o.custom) ? `<form class="qcustom"><input placeholder="${esc(t('ownAnswer'))}" aria-label="${esc(t('ownAnswerAria'))}" enterkeyhint="send">`
+      + `<button class="btn">${esc(t('answer'))}</button></form>` : '');
+}
+$('card').addEventListener('click', e => {
+  const b = e.target.closest('.opt');
+  if (!b) return;
+  b.closest('.qopts').querySelectorAll('button').forEach(x => { x.disabled = true; }); // a second tap won't send the answer twice
+  sendKeys($('card')._d.options[b.dataset.i].keys).then(ok => { if (!ok) $('card')._key = ''; });
+});
+$('card').addEventListener('submit', async e => {
+  e.preventDefault();
+  const inp = e.target.querySelector('input'), text = inp.value.trim(), o = $('card')._d?.options.find(x => x.custom);
+  if (!text || !o) return;
+  try {
+    await api(`agents/${encodeURIComponent(cur)}/answer`, { n: o.keys[0], text });
+    inp.value = '';
+    setTimeout(() => tick(true), 400);
+  } catch (err) { fail(err); }
+});
+
+function renderAgent() {
+  const a = agent, full = !msgs || mode === 'screen', blocked = a.status === 'blocked', card = blocked && !full ? a.dialog : null;
+  $('title').textContent = a.title;
+  $('sub').innerHTML = `<i class="dot ${esc(a.status)}"></i>${esc(a.project)} · ${esc(t('st_' + a.status))}`;
+  $('mode').hidden = !msgs;
+  $('mode').setAttribute('aria-pressed', mode === 'screen');
+  $('more').hidden = full || !a.more;
+  $('msgs').hidden = full;
+  if (!full) renderMsgs();
+  renderCard(card);
+  const showScreen = full || (blocked && !card);
+  $('screen').hidden = !showScreen;
+  $('keys').hidden = !showScreen;
+  if (showScreen) {
+    const text = tidy(a.screen), html = ansi(full ? text : text.split('\n').slice(-SCREEN_TAIL).join('\n'), isDark());
+    if ($('screen')._html !== html) $('screen').innerHTML = $('screen')._html = html;
+  }
+  $('status').hidden = a.status !== 'working';
+  $('statusText').textContent = a.since ? t('workingFor', ago(a.since)) : t('working');
+  $('quick').hidden = blocked || full || !quick().length;
+  input.placeholder = blocked ? t('writeInstead') : t('message');
+  downBtn();
+}
+
+const feed = $('feed');
+const nearBottom = () => feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+const toBottom = () => { feed.scrollTop = feed.scrollHeight; };
+function downBtn() {
+  $('down').hidden = !cur || nearBottom();
+  $('down').style.bottom = $('chat').querySelector('footer').offsetHeight + 12 + 'px';
+}
+feed.addEventListener('scroll', downBtn, { passive: true });
+$('down').addEventListener('click', () => feed.scrollTo({ top: feed.scrollHeight, behavior: 'smooth' }));
+$('more').addEventListener('click', () => { limit += PAGE; mv = ''; keepBottom = feed.scrollHeight - feed.scrollTop; tick(true); });
+
+async function loadAgent(force) {
+  const id = cur, d = await api(`agents/${encodeURIComponent(id)}?mv=${encodeURIComponent(mv)}&n=${limit}`);
+  if (id !== cur) return; // another agent was opened while we waited for the response
+  if ('messages' in d) msgs = d.messages;
+  mv = d.mv;
+  agent = d;
+  const recent = (msgs || []).slice(-12);
+  pending = pending.filter(p => Date.now() - p.at < 600000 && !recent.some(m => m.role === 'user' && m.text.trim() === p.text));
+  markSeen(id, d.seq);
+  const stick = force || nearBottom();
+  renderAgent();
+  if (keepBottom != null) { feed.scrollTop = feed.scrollHeight - keepBottom; keepBottom = null; } // "load earlier": the screen doesn't jump
+  else if (stick) toBottom();
+  downBtn();
+}
+
+async function tick(force) {
+  if (SETUP || document.hidden || unpaired || locked) return;
+  if (busy) { again = again || !!force; return; }
+  busy = true;
+  try {
+    if (!cur || wide.matches) renderList(await api('agents'));
+    if (cur) await loadAgent(force);
+    if (lost) { lost = false; banner(''); macLine(); }
+  } catch (e) {
+    if (e.code === 'agent_not_found') back();
+    else if (e.code !== 'unpaired' && e.code !== 'locked') {
+      lost = true;
+      macLine();
+      if (cur) banner(e.code !== 'http' ? e.message : t('macLostShort'), true);
+    }
+  }
+  busy = false;
+  if (again) { again = false; tick(true); }
+}
+
+// ---------- navigation ----------
+function route() {
+  const h = location.hash, m = h.match(/^#\/a\/(.+)/), id = m ? decodeURIComponent(m[1]) : null;
+  const next = h === '#/settings' ? 'settings' : h === '#/new' ? 'new' : id ? 'chat' : 'list';
+  if (next !== 'list' && view === 'list') fromList = routed; // came from the list — "back" will go through history
+  routed = true;
+  view = next;
+  cur = id;
+  if (id && id !== shown) {
+    shown = id; agent = msgs = null; mv = ''; limit = PAGE; pending = []; mode = 'chat';
+    atts.input = []; // attachments don't carry over to another agent
+    renderThumbs('input');
+    $('msgs').innerHTML = $('screen').innerHTML = $('screen')._html = $('sub').innerHTML = '';
+    renderCard(null);
+    for (const el of ['mode', 'screen', 'status', 'keys', 'more', 'down']) $(el).hidden = true;
+    $('title').textContent = known.find(a => a.id === id)?.title || '';
+  }
+  if (!id) input.blur();
+  if (lastList) renderList(lastList); // highlight the open agent on iPad
+  if (view === 'settings') openSettings();
+  if (view === 'new') openNew();
+  show();
+  tick(true);
+}
+function back() {
+  if (fromList) history.back();
+  else location.replace('#');
+}
+document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', back));
+$('back').addEventListener('click', back);
+
+function show() {
+  $('setup').hidden = !SETUP;
+  $('pair').hidden = SETUP || !unpaired;
+  $('pairHome').hidden = STANDALONE || inBrowser;
+  $('pairCode').hidden = !$('pairHome').hidden;
+  $('lock').hidden = SETUP || unpaired || !locked;
+  if (locked && !unpaired) prefetch().catch(() => {});
+  const app = $('app');
+  app.classList.toggle('open', !!cur);
+  app.classList.toggle('settings', view === 'settings');
+  app.classList.toggle('new', view === 'new');
+  $('chat').classList.toggle('none', !cur);
+  $('list').inert = !wide.matches && view !== 'list';
+  $('chat').inert = !cur;
+  $('settings').inert = view !== 'settings';
+  $('new').inert = view !== 'new';
+}
+wide.addEventListener('change', show);
+
+// Swipe from the left edge goes back, like in iOS. Safari already has this gesture, so only in the installed app.
+if (STANDALONE) {
+  const app = $('app'), chat = $('chat'), list = $('list');
+  let x0 = null, y0 = 0, t0 = 0, dx = 0, dragging = false;
+  chat.addEventListener('touchstart', e => {
+    const tc = e.touches[0];
+    if (!cur || wide.matches || e.touches.length > 1 || tc.clientX > 28) return;
+    x0 = tc.clientX; y0 = tc.clientY; t0 = e.timeStamp; dx = 0; dragging = false;
+  }, { passive: true });
+  chat.addEventListener('touchmove', e => {
+    if (x0 === null) return;
+    const tc = e.touches[0];
+    if (!dragging) { // the first move decides: swipe back or scroll
+      if (Math.abs(tc.clientY - y0) > Math.abs(tc.clientX - x0)) { x0 = null; return; }
+      dragging = true;
+      app.classList.add('drag');
+    }
+    dx = Math.max(0, tc.clientX - x0);
+    chat.style.transform = `translateX(${dx}px)`;
+    list.style.transform = `translateX(${-28 * (1 - Math.min(dx / chat.offsetWidth, 1))}%)`;
+  }, { passive: true });
+  const end = e => {
+    if (x0 === null) return;
+    // go back if dragged a third of the screen or flicked fast (but not from an accidental edge touch)
+    const go = dragging && e.type === 'touchend' && (dx > chat.offsetWidth / 3 || (dx > 60 && dx / (e.timeStamp - t0) > 0.5));
+    x0 = null;
+    if (go) app.classList.remove('open');
+    app.classList.remove('drag');
+    chat.style.transform = list.style.transform = '';
+    if (go) back();
+  };
+  chat.addEventListener('touchend', end);
+  chat.addEventListener('touchcancel', end);
+}
+
+// ---------- first launch on the phone: certificate ----------
+if (SETUP) {
+  const target = `https://${location.hostname}:${+(location.port || 80) + 1}/`;
+  $('setupGo').href = target;
+  const check = () => fetch(target + 'icon.png', { mode: 'no-cors', cache: 'no-store' }).then(() => {
+    document.querySelectorAll('#setup li').forEach(li => li.classList.add('ok'));
+    $('setupWait').hidden = true;
+    $('setupGo').hidden = false;
+  }, () => {});
+  check();
+  setInterval(check, 2000);
+}
+
+// ---------- device pairing ----------
+$('inBrowser').addEventListener('click', () => { inBrowser = true; show(); });
+$('code').addEventListener('input', e => { if (/^\d{3} ?\d{3}$/.test(e.target.value)) $('pairForm').requestSubmit(); });
+$('pairForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    await api('pair', { code: $('code').value, name: DEVICE });
+    unpaired = false;
+    $('code').value = '';
+    $('code').blur();
+    show();
+    tick(true);
+    paintPush();
+  } catch (err) {
+    banner(err.code !== 'http' ? err.message : t('noConnection'));
+    $('code').select();
+  }
+});
+
+// On the mac, below the list: QR and code for the phone.
+function qrSvg(rows) {
+  const n = rows.length;
+  let d = '';
+  rows.forEach((r, y) => { for (let x = 0; x < n; x++) if (r[x] === '1') d += `M${x} ${y}h1v1h-1z`; });
+  return `<svg viewBox="-3 -3 ${n + 6} ${n + 6}" shape-rendering="crispEdges"><rect x="-3" y="-3" width="${n + 6}" height="${n + 6}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
+}
+async function loadSetup(renew) {
+  try {
+    const s = await api('setup' + (renew ? '?renew' : ''));
+    $('macCode').textContent = s.code ? `${s.code.slice(0, 3)} ${s.code.slice(3)}` : t('codeClosed');
+    $('macUrl').textContent = s.url;
+    $('sameWifi').hidden = s.url.startsWith('https:'); // via the tunnel the phone can connect from anywhere
+    if (s.qr && $('qr')._url !== s.url) { $('qr').innerHTML = qrSvg(s.qr); $('qr')._url = s.url; }
+    $('qr').hidden = !s.qr;
+    $('connect').hidden = false;
+  } catch {}
+}
+if (IS_MAC) { loadSetup(true); setInterval(loadSetup, 10000); }
+
+// ---------- input ----------
+const input = $('input');
+function grow() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight + 2, 150) + 'px';
+  const photos = atts.input; // too early to send while a photo is still uploading
+  $('send').disabled = photos.some(a => !a.path) || (!input.value.trim() && !photos.length);
+}
+input.addEventListener('input', grow);
+input.addEventListener('keydown', e => { // on the mac Enter sends, on the phone it inserts a newline
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch.matches) { e.preventDefault(); $('composer').requestSubmit(); }
+});
+
+async function sendText(text) {
+  const id = cur, p = { text, at: Date.now() };
+  if (msgs) { pending.push(p); renderAgent(); toBottom(); }
+  try {
+    // the agent was waiting in a dialog — the server will close the dialog and send the message
+    await api(`agents/${encodeURIComponent(id)}/prompt`, { text }, { timeout: 20000 });
+    setTimeout(() => tick(true), 250);
+    return true;
+  } catch (err) {
+    pending = pending.filter(x => x !== p);
+    if (id === cur && agent) renderAgent();
+    fail(err, t('notSent'));
+    return false;
+  }
+}
+$('composer').addEventListener('submit', async e => {
+  e.preventDefault();
+  if ($('send').disabled) return;
+  const text = withPhotos(input.value.trim(), 'input');
+  if (!text) return;
+  input.value = '';
+  grow();
+  input.focus(); // the keyboard stays open, like in a messenger
+  if (!await sendText(text) && !input.value) { input.value = text; grow(); }
+});
+
+const renderQuick = () => { $('quick').innerHTML = quick().map(q => `<button class="chip" data-q="${esc(q)}">${esc(q)}</button>`).join(''); };
+$('quick').addEventListener('click', e => { const q = e.target.closest('.chip')?.dataset.q; if (q) sendText(q); });
+
+async function sendKeys(keys) {
+  try {
+    await api(`agents/${encodeURIComponent(cur)}/keys`, { keys });
+    setTimeout(() => tick(true), 300); // give the terminal time to redraw
+    return true;
+  } catch (e) { fail(e); return false; }
+}
+$('keys').addEventListener('click', e => { const k = e.target.dataset.k; if (k) sendKeys([k]); });
+$('stop').addEventListener('click', () => sendKeys(['esc']));
+$('mode').addEventListener('click', () => { mode = mode === 'chat' ? 'screen' : 'chat'; renderAgent(); toBottom(); });
+
+// Photos: downscale to 2000 px and re-encode as JPEG — uploads faster, and strips metadata such as the shot's location.
+async function shrink(file) {
+  try {
+    const img = await createImageBitmap(file), k = Math.min(1, 2000 / Math.max(img.width, img.height)), c = document.createElement('canvas');
+    c.width = Math.round(img.width * k);
+    c.height = Math.round(img.height * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return await new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(), 'image/jpeg', 0.85));
+  } catch { return file; }
+}
+// Attachments: upload to the mac right away and show a thumbnail; on send, the path goes to the agent in the message text.
+const atts = { input: [], task: [] };
+async function attach(blob, into) {
+  const a = { url: URL.createObjectURL(blob), path: null };
+  atts[into].push(a);
+  renderThumbs(into);
+  try { a.path = (await api('upload', await shrink(blob), { raw: true, timeout: 120000 })).path; }
+  catch (e) { atts[into] = atts[into].filter(x => x !== a); fail(e, t('photoFailed')); }
+  renderThumbs(into);
+}
+function renderThumbs(into) {
+  $(into + 'Thumbs').hidden = !atts[into].length;
+  $(into + 'Thumbs').innerHTML = atts[into].map((a, i) => `<span class="thumb${a.path ? '' : ' loading'}"><img src="${a.url}" alt="${esc(t('photoN', i + 1))}">`
+    + `<button type="button" data-i="${i}" aria-label="${esc(t('removePhoto'))}">×</button></span>`).join('');
+  if (into === 'input') grow();
+}
+for (const into of ['input', 'task']) {
+  $(into + 'Thumbs').addEventListener('click', e => {
+    const i = e.target.closest('button')?.dataset.i;
+    if (i != null) { URL.revokeObjectURL(atts[into][i].url); atts[into].splice(i, 1); renderThumbs(into); }
+  });
+  // paste via long-press in the field: an image from the clipboard becomes an attachment
+  $(into).addEventListener('paste', e => {
+    const files = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/'));
+    if (!files.length) return;
+    e.preventDefault();
+    files.forEach(f => attach(f, into));
+  });
+}
+const withPhotos = (text, into) => {
+  const paths = atts[into].filter(a => a.path).map(a => `[${t('photo')}: ${a.path}]`);
+  atts[into].forEach(a => URL.revokeObjectURL(a.url));
+  atts[into] = [];
+  renderThumbs(into);
+  return [text || (paths.length ? t('lookAtPhoto') : ''), ...paths].filter(Boolean).join('\n');
+};
+let attachInto = 'input';
+document.querySelectorAll('[data-attach]').forEach(b => b.addEventListener('click', () => { attachInto = b.dataset.attach; $('attachMenu').showModal(); }));
+$('pickPhoto').addEventListener('click', () => { $('attachMenu').close(); $('filePick').click(); }); // photo library with the screenshots album, camera, files
+$('filePick').addEventListener('change', () => { [...$('filePick').files].forEach(f => attach(f, attachInto)); $('filePick').value = ''; });
+$('pastePhoto').addEventListener('click', async () => {
+  $('attachMenu').close();
+  try {
+    for (const item of await navigator.clipboard.read()) { // iOS shows a "Paste" button — that's its confirmation for clipboard access
+      const type = item.types.find(ty => ty.startsWith('image/'));
+      if (type) return attach(await item.getType(type), attachInto);
+    }
+    banner(t('noImage'));
+  } catch { banner(t('clipboardBlocked')); }
+});
+
+// ---------- agent actions: tap on the title ----------
+async function toggleIn(key, id) {
+  settings ||= await api('settings');
+  const list = settings[key].includes(id) ? settings[key].filter(x => x !== id) : [...settings[key], id];
+  await api('settings', { [key]: list });
+  settings = { ...settings, [key]: list };
+  return list.includes(id);
+}
+$('head').addEventListener('click', () => {
+  if (!agent) return;
+  sw($('mMute'), agent.muted);
+  sw($('mAlways'), agent.always);
+  $('menu').showModal();
+});
+for (const [btn, key] of [['mMute', 'muted'], ['mAlways', 'always']]) $(btn).addEventListener('click', async () => {
+  try { agent[key] = await toggleIn(key, cur); sw($(btn), agent[key]); } catch (e) { fail(e); }
+});
+$('mRename').addEventListener('click', async () => {
+  const name = prompt(t('renamePrompt'), agent.title);
+  if (name === null) return;
+  try { await api(`agents/${encodeURIComponent(cur)}/rename`, { name }); $('menu').close(); tick(true); } catch (e) { fail(e); }
+});
+$('mClose').addEventListener('click', async () => {
+  if (!confirm(t('closeConfirm', agent.title))) return;
+  try { await api(`agents/${encodeURIComponent(cur)}/close`, {}); $('menu').close(); back(); } catch (e) { fail(e); }
+});
+
+// ---------- settings ----------
+async function openSettings() {
+  renderUiSettings();
+  try {
+    [settings, devices] = await Promise.all([api('settings'), api('devices')]);
+    me = devices.find(d => d.me);
+    renderSettings();
+    if (me && !me.lock) prefetch().catch(() => {}); // for enabling Face ID — see prefetch
+  } catch (e) { fail(e); }
+  paintPush();
+}
+const mutedVal = () => settings.muted.length ? t('mutedCount', settings.muted.length) : t('none');
+function renderSettings() {
+  document.querySelectorAll('[data-s]').forEach(b => sw(b, settings[b.dataset.s]));
+  const [from, to] = (settings.quiet || '23:00-08:00').split('-');
+  sw($('sQuiet'), !!settings.quiet);
+  $('quietTimes').hidden = !settings.quiet;
+  $('qFrom').value = from;
+  $('qTo').value = to;
+  $('mutedVal').textContent = mutedVal();
+  $('mutedList').innerHTML = known.map(a => `<div class="cell"><span>${esc(a.title)}<small>${esc(a.project)}</small></span>`
+    + `<button class="switch" role="switch" data-mute="${esc(a.id)}" aria-checked="${settings.muted.includes(a.id)}" aria-label="${esc(t('muteAria', a.title))}"></button></div>`).join('')
+    || `<div class="cell"><span class="val">${esc(t('noAgentsShort'))}</span></div>`;
+  $('secGroup').hidden = IS_MAC || !me;
+  sw($('sLock'), me?.lock);
+  $('sLockMin').value = me?.lockMin || 5;
+  const when = at => { const a = ago(at); return !a ? '' : a === t('now') ? t('seenJustNow') : a === t('yesterday') ? t('seenYesterday') : t('seenAgo', a); };
+  $('devices').innerHTML = devices.map(d => `<div class="cell"><span class="devic">${ICON[d.name === 'iPad' ? 'ipad' : d.name === 'Mac' ? 'mac' : 'phone']}</span>`
+    + `<span>${esc(d.name)}<small>${esc(d.me ? t('thisDevice') : when(d.seen))}</small></span>`
+    + (d.me ? '' : `<button class="link danger" data-dev="${esc(d.id)}">${esc(t('removeDevice'))}</button>`) + '</div>').join('')
+    || `<div class="cell"><span class="val">${esc(t('noDevices'))}</span></div>`;
+  $('mHost').textContent = mac?.host || location.host;
+  $('mTunnelCell').hidden = !mac?.tunnel;
+  $('mTunnel').textContent = mac?.tunnel === 'ok' ? t('tunnelOk') : t('tunnelDown');
+  $('mPower').textContent = mac ? power(mac) : '';
+}
+function renderUiSettings() {
+  $('sLang').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === (ui.lang || 'auto')));
+  $('sTheme').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === ui.theme));
+  $('sAccent').innerHTML = Object.entries(ACCENTS).map(([k, c]) =>
+    `<button data-v="${k}" style="background:${c[isDark() ? 0 : 1]}" aria-label="${esc(t(k))}" aria-pressed="${ui.accent === k}"></button>`).join('');
+  $('sSize').value = ui.size;
+  sw($('sCompact'), ui.compact);
+  $('quickEdit').value = quick().join('\n');
+}
+// A new language: static texts at once, server texts (list notes, errors) from the next request.
+function relang() {
+  applyLang();
+  renderUiSettings();
+  if (settings) renderSettings();
+  renderQuick();
+  listHtml = $('filters')._html = '';
+  if (lastList) renderList(lastList);
+  if (agent) { $('card')._key = ''; renderAgent(); }
+  tick(true);
+}
+$('settings').addEventListener('click', async e => {
+  const b = e.target.closest('button');
+  if (!b || b.hasAttribute('data-back')) return;
+  try {
+    if (b.dataset.s) {
+      settings[b.dataset.s] = !settings[b.dataset.s];
+      sw(b, settings[b.dataset.s]);
+      await api('settings', { [b.dataset.s]: settings[b.dataset.s] });
+    } else if (b.dataset.mute) {
+      sw(b, await toggleIn('muted', b.dataset.mute));
+      $('mutedVal').textContent = mutedVal();
+    } else if (b.id === 'sQuiet') {
+      settings.quiet = settings.quiet ? '' : `${$('qFrom').value || '23:00'}-${$('qTo').value || '08:00'}`;
+      await api('settings', { quiet: settings.quiet });
+      renderSettings();
+    } else if (b.closest('#sLang')) { ui.lang = b.dataset.v; saveUi(); relang(); }
+    else if (b.closest('#sTheme')) { ui.theme = b.dataset.v; saveUi(); renderUiSettings(); }
+    else if (b.closest('#sAccent')) { ui.accent = b.dataset.v; saveUi(); renderUiSettings(); }
+    else if (b.id === 'sCompact') { ui.compact = !ui.compact; saveUi(); renderUiSettings(); }
+    else if (b.id === 'sPush') await togglePush();
+    else if (b.id === 'sLock') { await (me.lock ? api('lock/disable', {}) : enableLock()); banner(me.lock ? t('faceIdOff') : t('faceIdOn')); await openSettings(); }
+    else if (b.dataset.dev && confirm(t('removeConfirm'))) {
+      await api('devices/remove', { id: b.dataset.dev });
+      await openSettings();
+    }
+  } catch (err) {
+    pre = null;
+    if (err.code) fail(err);
+    else banner(err.name === 'NotAllowedError' ? t('faceIdCancelled') : err.message);
+  }
+});
+for (const id of ['qFrom', 'qTo']) $(id).addEventListener('change', () => {
+  if (!settings?.quiet || !$('qFrom').value || !$('qTo').value) return;
+  settings.quiet = `${$('qFrom').value}-${$('qTo').value}`;
+  api('settings', { quiet: settings.quiet }).catch(fail);
+});
+$('sSize').addEventListener('input', () => { ui.size = +$('sSize').value; saveUi(); });
+$('quickEdit').addEventListener('change', () => {
+  ui.quick = $('quickEdit').value.split('\n').map(s => s.trim()).filter(Boolean).slice(0, 12);
+  saveUi();
+  renderQuick();
+});
+$('sLockMin').addEventListener('change', () => api('lock/timeout', { min: +$('sLockMin').value }).catch(fail));
+
+// ---------- Face ID: this device's passkey ----------
+const b64e = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64d = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+// Safari opens Face ID only directly from a tap, so the one-time challenge is fetched from the server in advance.
+let pre = null;
+async function prefetch() {
+  if (!pre || Date.now() - pre.at > 90000) pre = { ...await api('lock/challenge', {}), at: Date.now() };
+  return pre;
+}
+async function enableLock() {
+  if (!window.PublicKeyCredential) throw new Error(t('faceIdUnsupported'));
+  const c = await prefetch();
+  pre = null;
+  const cred = await navigator.credentials.create({ publicKey: {
+    challenge: b64d(c.challenge), rp: { name: 'Herdr', id: location.hostname },
+    user: { id: crypto.getRandomValues(new Uint8Array(16)), name: `Herdr · ${DEVICE}`, displayName: 'Herdr' },
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }], timeout: 60000, attestation: 'none',
+    authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'discouraged' },
+  } });
+  const pub = cred.response.getPublicKey?.();
+  if (!pub || cred.response.getPublicKeyAlgorithm?.() !== -7) throw new Error(t('faceIdBadKey'));
+  await api('lock/enable', { id: b64e(cred.rawId), pub: b64e(pub), clientData: b64e(cred.response.clientDataJSON) });
+}
+async function unlock() {
+  const c = await prefetch();
+  pre = null;
+  const a = await navigator.credentials.get({ publicKey: {
+    challenge: b64d(c.challenge), rpId: location.hostname, timeout: 60000, userVerification: 'required',
+    allowCredentials: c.credId ? [{ type: 'public-key', id: b64d(c.credId) }] : [],
+  } });
+  await api('lock/unlock', { authData: b64e(a.response.authenticatorData), clientData: b64e(a.response.clientDataJSON), sig: b64e(a.response.signature) });
+  locked = false;
+  show();
+  tick(true);
+}
+$('unlockBtn').addEventListener('click', () => unlock().catch(e => {
+  pre = null;
+  prefetch().catch(() => {});
+  banner(e.name === 'NotAllowedError' ? t('faceIdTapAgain') : e.message);
+}));
+
+// ---------- new agent ----------
+let project = null, kind = 'claude';
+async function openNew() {
+  $('task').value = '';
+  atts.task = [];
+  renderThumbs('task');
+  $('dirInput').hidden = true;
+  $('startBtn').disabled = false;
+  sw($('nPlan'), false);
+  sw($('nNotify'), true);
+  try {
+    const list = await api('projects');
+    project = list[0] || null;
+    $('projects').innerHTML = list.map((d, i) => `<button class="pchip" data-d="${esc(d)}" aria-pressed="${i === 0}">${avatar(d.split('/').pop())}${esc(d.split('/').pop())}</button>`).join('')
+      + `<button class="pchip other" data-d="" aria-pressed="false">${esc(t('otherFolder'))}</button>`;
+    $('dirPath').textContent = project ? tilde(project) : '';
+  } catch (e) { fail(e); }
+}
+$('projects').addEventListener('click', e => {
+  const b = e.target.closest('.pchip');
+  if (!b) return;
+  $('projects').querySelectorAll('.pchip').forEach(x => x.setAttribute('aria-pressed', x === b));
+  project = b.dataset.d || null;
+  $('dirInput').hidden = !!project;
+  if (!project) $('dirInput').focus();
+  $('dirPath').textContent = project ? tilde(project) : '';
+});
+$('kind').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  kind = b.dataset.v;
+  $('kind').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b));
+  $('planCell').hidden = kind !== 'claude';
+});
+for (const id of ['nPlan', 'nNotify']) $(id).addEventListener('click', () => sw($(id), !isOn(id)));
+$('startBtn').addEventListener('click', async () => {
+  const cwd = project || $('dirInput').value.trim();
+  if (!cwd) return banner(t('pickProject'));
+  $('startBtn').disabled = true;
+  $('startLabel').textContent = t('starting');
+  try {
+    if (atts.task.some(a => !a.path)) throw new Error(t('photoUploading'));
+    const task = withPhotos($('task').value.trim(), 'task');
+    const { id } = await api('agents/new', { cwd, kind, task, plan: isOn('nPlan'), notify: isOn('nNotify') }, { timeout: 90000 });
+    location.replace('#/a/' + encodeURIComponent(id)); // replace the "new agent" screen: "back" from the chat leads to the list
+  } catch (e) { e.code ? fail(e) : banner(e.message); }
+  $('startBtn').disabled = false;
+  $('startLabel').textContent = t('start');
+});
+
+// ---------- iOS keyboard ----------
+// iOS doesn't shrink the page for the keyboard, it scrolls it. Keep the app height equal to the visible area.
+const vv = window.visualViewport;
+if (vv) {
+  const fit = () => {
+    document.documentElement.style.setProperty('--h', vv.height + 'px');
+    $('app').classList.toggle('kb', innerHeight - vv.height > 120);
+    scrollTo(0, 0);
+    if (cur) downBtn();
+  };
+  vv.addEventListener('resize', fit);
+  vv.addEventListener('scroll', fit);
+  fit();
+}
+
+// ---------- notifications ----------
+let reg = null, subscribed = false;
+async function initPush() {
+  if (SETUP || !('serviceWorker' in navigator)) return;
+  reg = await navigator.serviceWorker.register('/sw.js');
+  navigator.serviceWorker.addEventListener('message', e => { if (e.data?.open) location.hash = '#/a/' + encodeURIComponent(e.data.open); });
+  if (IS_MAC) { $('pushCell').hidden = true; return; } // notifications are for the phone
+  if (!('PushManager' in window)) { $('homeCard').hidden = STANDALONE; $('pushCell').hidden = true; return; } // iOS allows push only for an app added to the Home Screen
+  await paintPush();
+}
+async function paintPush() {
+  if (!reg?.pushManager) return;
+  subscribed = !!await reg.pushManager.getSubscription();
+  sw($('sPush'), subscribed);
+  $('pushCard').hidden = subscribed || unpaired || Notification.permission === 'denied';
+}
+async function togglePush() {
+  // ask for permission as the very first action: iOS shows the prompt only in response to a tap
+  const perm = subscribed ? null : Notification.requestPermission();
+  try {
+    const sub = await reg.pushManager.getSubscription();
+    if (subscribed && sub) {
+      await api('push/unsubscribe', { endpoint: sub.endpoint });
+      await sub.unsubscribe();
+      banner(t('pushOff'));
+    } else {
+      if (await perm !== 'granted') throw new Error(t('pushBlocked'));
+      const { key } = await api('push/key');
+      const fresh = sub || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64d(key) });
+      try { await api('push/subscribe', fresh.toJSON()); } catch (e) { await fresh.unsubscribe(); throw e; }
+    }
+  } catch (e) { banner(e.message); }
+  await paintPush();
+}
+$('pushOn').addEventListener('click', togglePush);
+
+applyLang();
+applyUi();
+renderQuick();
+addEventListener('hashchange', route);
+document.addEventListener('visibilitychange', () => tick());
+setInterval(tick, POLL_MS);
+route();
+initPush().catch(() => {});
