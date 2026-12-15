@@ -37,6 +37,7 @@ state.devices ||= (state.tokens || []).map(id => ({ id, name: 'iPhone', at: Date
 delete state.tokens;
 state.settings = { done: true, asked: true, atMac: false, quiet: '', muted: [], always: [], ...state.settings };
 state.names ||= {}; // custom agent names from the app: terminal -> name (herdr names are Latin-only)
+state.unread ||= []; // agents a notification was sent about and that haven't been opened since: the icon badge
 const save = () => fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
 let dirty = false; // "last seen" is written to disk once a minute, not on every request
 // Access from anywhere via the "herdr-pocket" Cloudflare Tunnel: an address like herdr.example.com is set by `node server.js tunnel`.
@@ -270,6 +271,7 @@ async function detail(id, knownMv, n, lang) {
     run(HERDR, ['agent', 'read', id, '--source', 'recent', '--lines', '200', '--format', 'ansi']),
   ]);
   const a = view(agent), chat = chatOf(a.sid, n), s = state.settings;
+  if (state.unread.includes(id)) { state.unread = state.unread.filter(x => x !== id); dirty = true; } // opened: read
   return {
     ...a, ...brief(a, chat?.flat, lang), screen, mv: chat?.mv || '', more: !!chat?.more,
     muted: s.muted.includes(id), always: s.always.includes(id),
@@ -378,16 +380,25 @@ const track = new Map(); // id -> { status, was, ticks, at }
 async function watch() {
   let list;
   try { list = await agents(); } catch { return; } // herdr isn't running — try again on the next tick
-  const badge = list.filter(a => a.status === 'blocked' || a.status === 'done').length;
+  const left = stillUnread(state.unread, list);
+  if (left.length !== state.unread.length) { state.unread = left; dirty = true; }
   for (const a of list) {
     const t = track.get(a.id);
     if (!t) track.set(a.id, { status: a.status, ticks: 9, at: Date.now() }); // on server start, don't report old events
     else if (t.status !== a.status) track.set(a.id, { status: a.status, was: t.status, ticks: 0, at: Date.now() });
-    else if (++t.ticks === 1 && wantsAttention(t.was, t.status) && state.subs.length && await wanted(a, state.settings))
+    else if (++t.ticks === 1 && wantsAttention(t.was, t.status) && state.subs.length && await wanted(a, state.settings)) {
+      if (!state.unread.includes(a.id)) { state.unread.push(a.id); dirty = true; }
+      const badge = state.unread.length;
       push(lang => ({ id: a.id, title: a.title, body: notice(a.status, flatOf(a.sid), lang), badge }));
+    }
   }
   for (const id of track.keys()) if (!list.some(a => a.id === id)) track.delete(id);
 }
+
+// The badge counts unread notifications, like any iOS app. herdr keeps an agent "done" until its pane is focused on the
+// Mac, so counting statuses would include agents that finished while you were at the Mac and never notified you.
+// An agent leaves the count once it's opened in the app (see detail) or moves on: works again, goes idle, or is closed.
+const stillUnread = (unread, list) => unread.filter(id => list.some(a => a.id === id && (a.status === 'blocked' || a.status === 'done')));
 
 // Whether to send a push per the settings: what to notify about, whether the agent is muted, quiet hours, whether you're at the mac.
 async function wanted(a, s, now = new Date()) {
@@ -679,7 +690,7 @@ async function handle(req, res) {
     const m = p.match(/^\/api\/agents\/([A-Za-z0-9][\w:-]*)(?:\/(prompt|keys|answer|rename|close))?$/);
 
     if (req.method === 'GET') {
-      if (p === '/api/agents') return send(200, { agents: await agents(lang), mac: await mac() });
+      if (p === '/api/agents') return send(200, { agents: await agents(lang), mac: await mac(), unread: state.unread.length });
       if (m && !m[2]) return send(200, await detail(m[1], url.searchParams.get('mv'), Math.min(MAX_FLAT, +url.searchParams.get('n') || BLOCKS), lang));
       if (p === '/api/settings') return send(200, state.settings);
       if (p === '/api/devices') return send(200, state.devices.map(d =>
@@ -862,5 +873,5 @@ if (require.main === module) {
   else main();
 }
 
-module.exports = { access, pair, newCode, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion,
+module.exports = { access, pair, newCode, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion, stillUnread,
   wantsAttention, vapidAuth, vapidPub, encrypt, notice, toolLabel };

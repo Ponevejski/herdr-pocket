@@ -146,7 +146,7 @@ function renderList(d) {
   $('empty').hidden = !!pick.length;
   $('empty').textContent = list.length ? t('emptyFilter') : t('noAgents');
   macLine();
-  badge(waiting.length);
+  badge(d.unread ?? waiting.length); // the same count the notifications set: unread ones
 }
 $('filters').addEventListener('click', e => { const f = e.target.closest('.chip')?.dataset.f; if (f && lastList) { filter = f; renderList(lastList); } });
 

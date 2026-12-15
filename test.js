@@ -1,7 +1,7 @@
 // node test.js — checks the logic that breaks silently: transcript parsing, rendering, access, push signing and encryption.
 'use strict';
 const assert = require('assert'), crypto = require('crypto');
-const { access, pair, newCode, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion,
+const { access, pair, newCode, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion, stillUnread,
   wantsAttention, vapidAuth, vapidPub, encrypt, notice, toolLabel } = require('./server.js');
 const { md, ansi, tidy } = require('./public/render.js');
 
@@ -110,6 +110,10 @@ assert.strictEqual(access({ host: 'herdr.example.com', origin: 'https://herdr.ex
 const code = newCode();
 for (let i = 0; i < 5; i++) assert.throws(() => pair('x'), /Wrong code/);
 assert.throws(() => pair(code), /Pairing is closed/);
+
+// --- icon badge: only notified agents that are still waiting; done after working again or closed — gone
+const ag = (id, status) => ({ id, status });
+assert.deepStrictEqual(stillUnread(['a', 'b', 'c', 'd'], [ag('a', 'done'), ag('b', 'working'), ag('c', 'blocked')]), ['a', 'c']);
 
 // --- when to send a push
 assert(wantsAttention('working', 'done') && wantsAttention('working', 'idle') && wantsAttention('idle', 'blocked'));
