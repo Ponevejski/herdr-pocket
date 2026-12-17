@@ -15,18 +15,19 @@
 <style>
 :root {
   color-scheme: light;
-  --bg: #f2f2f7; --card: #fff; --card2: #e5e5ea; --bar: rgba(249,249,249,.94); --text: #1c1c1e; --muted: #6c6c70;
+  --bg: #f2f2f7; --card: #fff; --card2: #e5e5ea; --bar: rgba(249,249,249,.82); --glass: rgba(255,255,255,.68); --edge: rgba(255,255,255,.7); --float: 0 8px 28px rgba(0,0,0,.13); --text: #1c1c1e; --muted: #6c6c70;
   --line: rgba(60,60,67,.2); --bubble: #e5e5ea; --code: #e5e5ea; --track: #e5e5ea; --off: #e9e9ea; --seg-on: #fff;
   --blocked: #9a5c00; --blocked-ring: #d98200; --done: #157a40; --done-ring: #1f9d55; --working: #2463d6; --idle: #c7c7cc;
   --danger: #d70015; --danger-bg: rgba(215,0,21,.1); --add: #157a40; --add-bg: rgba(31,157,85,.12); --del: #b3261e; --del-bg: rgba(215,0,21,.1);
   --av-s: 80%; --av-l: 91%; --avf-s: 55%; --avf-l: 32%;
   --accent: #b84d26; --on-accent: #fff;
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace; --ease: cubic-bezier(.2, .9, .25, 1);
+  --nav: calc(env(safe-area-inset-top) + 52px); /* height of a screen header: the content scrolls under it */
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme=light]) {
     color-scheme: dark;
-    --bg: #000; --card: #161618; --card2: #2c2c2e; --bar: rgba(11,11,12,.94); --text: #f2f2f7; --muted: #8e8e93;
+    --bg: #000; --card: #161618; --card2: #2c2c2e; --bar: rgba(16,16,18,.78); --glass: rgba(50,50,54,.6); --edge: rgba(255,255,255,.13); --float: 0 8px 28px rgba(0,0,0,.5); --text: #f2f2f7; --muted: #8e8e93;
     --line: rgba(84,84,88,.6); --bubble: #2c2c2e; --code: #1c1c1e; --track: #2c2c2e; --off: #39393d; --seg-on: #636366;
     --blocked: #ffb020; --blocked-ring: #ffb020; --done: #34c26b; --done-ring: #34c26b; --working: #4d8dff; --idle: #48484a;
     --danger: #ff6961; --danger-bg: rgba(255,105,97,.16); --add: #7ee2a1; --add-bg: rgba(52,194,107,.14); --del: #ff9a94; --del-bg: rgba(255,105,97,.14);
@@ -36,7 +37,7 @@
 }
 :root[data-theme=dark] {
   color-scheme: dark;
-  --bg: #000; --card: #161618; --card2: #2c2c2e; --bar: rgba(11,11,12,.94); --text: #f2f2f7; --muted: #8e8e93;
+  --bg: #000; --card: #161618; --card2: #2c2c2e; --bar: rgba(16,16,18,.78); --glass: rgba(50,50,54,.6); --edge: rgba(255,255,255,.13); --float: 0 8px 28px rgba(0,0,0,.5); --text: #f2f2f7; --muted: #8e8e93;
   --line: rgba(84,84,88,.6); --bubble: #2c2c2e; --code: #1c1c1e; --track: #2c2c2e; --off: #39393d; --seg-on: #636366;
   --blocked: #ffb020; --blocked-ring: #ffb020; --done: #34c26b; --done-ring: #34c26b; --working: #4d8dff; --idle: #48484a;
   --danger: #ff6961; --danger-bg: rgba(255,105,97,.16); --add: #7ee2a1; --add-bg: rgba(52,194,107,.14); --del: #ff9a94; --del-bg: rgba(255,105,97,.14);
@@ -61,7 +62,11 @@ svg { flex: none; }
   background: var(--accent); color: var(--on-accent); font-size: 1rem; font-weight: 600; text-decoration: none;
 }
 .btn.wide { width: 100%; }
-.btn:active, .round:active, .chip:active, .opt:active { opacity: .7; }
+.btn, .round, .chip, .opt, .fab { transition: transform .2s var(--ease), opacity .2s; }
+.btn:active, .round:active, .chip:active, .opt:active, .fab:active { opacity: .7; transform: scale(.96); }
+/* glass: translucent, blurs and saturates what scrolls under it, with a light edge */
+.glass, #banner.ok, #down, dialog .group { background: var(--glass); border: .5px solid var(--edge); box-shadow: var(--float);
+  -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%); }
 .btn:disabled { opacity: .45; }
 .link { border: 0; background: none; color: var(--accent); font-size: .88rem; padding: 10px; }
 .danger { color: var(--danger); }
@@ -74,13 +79,13 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
   max-width: 88%; padding: 8px 16px; border-radius: 20px; background: #c0392b; color: #fff; font-size: .82rem; text-align: center;
   box-shadow: 0 4px 18px rgba(0,0,0,.25); animation: drop .3s var(--ease);
 }
-#banner.ok { background: rgba(58,58,60,.96); }
+#banner.ok { color: var(--text); }
 @keyframes drop { from { opacity: 0; transform: translate(-50%, -14px); } }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
 @keyframes fade { from { opacity: 0; } }
 
 /* ---------- iOS-style transitions: a screen slides in from the right, the list slides left; new agent — from the bottom ---------- */
-#list { transition: transform .38s var(--ease); }
+#list { z-index: 0; transition: transform .38s var(--ease); } /* z-index: its sticky header and dock stay under the chat that slides over */
 #chat, #settings { z-index: 1; transform: translateX(100%); visibility: hidden; box-shadow: -12px 0 32px rgba(0,0,0,.14);
   transition: transform .38s var(--ease), visibility 0s .38s; }
 #settings { z-index: 2; }
@@ -122,13 +127,24 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 #lock .lead { margin-top: 14px; font-size: .76rem; }
 
 /* ---------- list ---------- */
-#list > * { flex: none; } /* otherwise the scrollable filter row shrinks to zero */
-#list { overflow-x: hidden; overflow-y: auto; padding: calc(env(safe-area-inset-top) + 12px) 16px calc(env(safe-area-inset-bottom) + 28px); }
-.top { display: flex; align-items: center; gap: 10px; }
-.top h1 { flex: 1; margin: 0; font-size: 2rem; font-weight: 700; letter-spacing: -.02em; }
+#list > * { flex: none; }
+#list { overflow-x: hidden; overflow-y: auto; padding: 0 16px calc(env(safe-area-inset-bottom) + 10px);
+  background: radial-gradient(120% 300px at 0 0, color-mix(in srgb, var(--accent) 13%, transparent), transparent 70%) var(--bg); }
+.top { display: flex; align-items: center; gap: 10px; margin: 0 -16px; padding: calc(env(safe-area-inset-top) + 10px) 16px 8px; }
+.top h1 { flex: 1; margin: 0; font-size: 2rem; font-weight: 700; letter-spacing: -.02em; transform-origin: 0 50%; }
+/* the large title: as the list scrolls, it shrinks into a glass bar that stays on top — the scroll itself drives it */
+@supports (animation-timeline: scroll()) {
+  .top { position: sticky; top: 0; z-index: 2; }
+  /* opacity 0 is the resting state: a list too short to scroll has no timeline, and then the bar must stay hidden */
+  .top::before { content: ""; position: absolute; inset: 0; z-index: -1; opacity: 0; background: var(--bar); border-bottom: .5px solid var(--line);
+    -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%);
+    animation: bar linear both; animation-timeline: scroll(nearest); animation-range: 0 44px; }
+  .top h1 { animation: shrink linear both; animation-timeline: scroll(nearest); animation-range: 0 44px; }
+}
+@keyframes shrink { to { transform: scale(.6); } }
+@keyframes bar { to { opacity: 1; } }
 .round { flex: none; width: 44px; height: 44px; border: 0; border-radius: 50%; padding: 0; display: grid; place-items: center;
   background: var(--card2); color: var(--text); text-decoration: none; }
-.round.accent { background: var(--accent); color: var(--on-accent); }
 .macline { display: flex; align-items: center; gap: 8px; min-height: 1.4em; margin: 4px 0 14px; color: var(--muted); font-size: .88rem; }
 .macline i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--done-ring); }
 .macline.off i { background: var(--danger); }
@@ -136,18 +152,23 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .chips { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; }
 .chips::-webkit-scrollbar { display: none; }
 .chip { flex: none; height: 38px; padding: 0 14px; border: 0; border-radius: 19px; background: var(--card2); font-size: .88rem; white-space: nowrap; }
-.chip[aria-pressed=true] { background: var(--text); color: var(--bg); font-weight: 600; }
-.sec { margin-top: 18px; }
+.sec { margin-top: 18px; animation: fade .3s; }
 .sec h3, .scroll h3 { display: flex; justify-content: space-between; margin: 0 4px 8px; font-size: .76rem; font-weight: 400; color: var(--muted);
   text-transform: uppercase; letter-spacing: .03em; }
-.rows { background: var(--card); border-radius: 18px; overflow: hidden; }
-.row { position: relative; display: flex; align-items: center; gap: 12px; padding: 12px 14px; color: inherit; text-decoration: none; }
+/* each row carries its own background: when the order changes it glides over the others as a solid card */
+.rows { background: var(--card); border-radius: 22px; }
+.row { position: relative; display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: var(--card); color: inherit; text-decoration: none;
+  transition: background-color .2s; -webkit-user-drag: none; } /* no drag: a long-press opens the agent's actions, it doesn't lift the link */
+.row:first-child { border-radius: 22px 22px 0 0; }
+.row:last-child { border-radius: 0 0 22px 22px; }
+.row:only-child { border-radius: 22px; }
 .row + .row::before { content: ""; position: absolute; top: 0; left: 80px; right: 0; border-top: .5px solid var(--line); }
 .row:active, .row[aria-current] { background: var(--card2); }
 .av { position: relative; flex: none; width: 52px; height: 52px; }
 .av svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .av b { position: absolute; inset: 5px; border-radius: 50%; display: grid; place-items: center; font-size: .82rem; font-weight: 700;
-  background: hsl(var(--h) var(--av-s) var(--av-l)); color: hsl(var(--h) var(--avf-s) var(--avf-l)); }
+  background: linear-gradient(150deg, hsl(var(--h) var(--av-s) calc(var(--av-l) + 4%)), hsl(calc(var(--h) + 30) var(--av-s) calc(var(--av-l) - 5%)));
+  color: hsl(var(--h) var(--avf-s) var(--avf-l)); }
 .ring { fill: none; stroke-width: 2.5; stroke: var(--idle); }
 .ring.bg { display: none; stroke: var(--track); }
 .blocked .ring { stroke: var(--blocked-ring); }
@@ -161,6 +182,10 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .t2 { font-size: .88rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .blocked .t2 { color: var(--blocked); }
 .done .t2 { color: var(--done); }
+/* working: a highlight runs along the line, like "thinking" in an AI app */
+.working .t2, #statusText { background: linear-gradient(90deg, var(--muted) 38%, var(--text) 50%, var(--muted) 62%) 0 0 / 250% 100%;
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: shim 2.4s linear infinite; }
+@keyframes shim { from { background-position: 100% 0; } to { background-position: -66% 0; } }
 /* an agent that waits for you: two lines of its question or answer, and a mark on the icon — not by color alone */
 #app:not(.compact) .row:is(.blocked, .done) .t2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
 .row:is(.blocked, .done) .av::after { content: "?"; position: absolute; right: -2px; bottom: -2px; width: 20px; height: 20px; border-radius: 50%;
@@ -171,7 +196,7 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .compact .av b { inset: 4px; font-size: .64rem; }
 .compact .row .av::after { right: -3px; bottom: -3px; width: 16px; height: 16px; font-size: .56rem; }
 .compact .row + .row::before { left: 62px; }
-.card { margin: 14px 0 0; padding: 16px; border-radius: 16px; background: var(--card); }
+.card { margin: 14px 0 0; padding: 16px; border-radius: 22px; background: var(--card); }
 .card b { display: block; font-size: .94rem; }
 .card p { margin: 4px 0 0; color: var(--muted); font-size: .88rem; }
 .card .btn { height: 38px; margin-top: 12px; padding: 0 18px; font-size: .88rem; }
@@ -181,10 +206,26 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 #qr svg { display: block; width: 100%; height: 100%; }
 #macCode { display: block; margin-top: 6px; color: var(--text); font: 600 24px var(--mono); letter-spacing: .12em; }
 .hint { margin: 24px 4px 0; color: var(--muted); font-size: .82rem; text-align: center; }
+/* the dock floats over the list at the bottom, under the thumb: filters and the new-agent button; the rows fade out beneath it */
+.dock { position: sticky; bottom: calc(env(safe-area-inset-bottom) + 10px); z-index: 2; display: flex; align-items: center; gap: 10px;
+  margin-top: auto; padding-top: 22px; pointer-events: none; }
+.dock > * { pointer-events: auto; }
+.dock::before { content: ""; position: absolute; z-index: -1; inset: 0 -16px calc(-10px - env(safe-area-inset-bottom)); background: linear-gradient(transparent, var(--bg) 70%); }
+#filters { position: relative; flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(3, 1fr); height: 52px; padding: 4px; border-radius: 26px; }
+#filters::before { content: ""; position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 3); border-radius: 22px;
+  background: var(--seg-on); box-shadow: 0 1px 4px rgba(0,0,0,.14); transform: translateX(calc(var(--i, 0) * 100%)); transition: transform .36s var(--ease); }
+#filters button { position: relative; min-width: 0; display: flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 22px; padding: 0 4px;
+  background: none; color: var(--muted); font-size: 14px; white-space: nowrap; transition: color .2s; } /* px: like a tab bar, it doesn't grow with the text size — three labels must fit */
+#filters button[aria-pressed=true] { color: var(--text); font-weight: 600; }
+#filters button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#filters b { font-weight: 600; font-variant-numeric: tabular-nums; }
+#filters.alert [data-f=wait] b { min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--blocked-ring); color: #1c1c1e; font-size: 12px; line-height: 20px; }
+.fab { flex: none; width: 52px; height: 52px; margin-left: auto; border-radius: 50%; display: grid; place-items: center; background: var(--accent); color: var(--on-accent);
+  box-shadow: var(--float), inset 0 1px 0 rgba(255,255,255,.3); }
 
 /* ---------- screen headers ---------- */
-.nav { flex: none; display: flex; align-items: center; padding: calc(env(safe-area-inset-top) + 2px) 6px 6px;
-  background: var(--bar); border-bottom: .5px solid var(--line); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px); }
+.nav { position: absolute; z-index: 2; top: 0; left: 0; right: 0; display: flex; align-items: center; padding: calc(env(safe-area-inset-top) + 2px) 6px 6px;
+  background: var(--bar); border-bottom: .5px solid var(--line); -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%); }
 .nav > .side { flex: 0 0 104px; display: flex; align-items: center; }
 .nav > .side:last-child { justify-content: flex-end; }
 .navback { display: flex; align-items: center; height: 44px; padding: 0 4px; border: 0; background: none; color: var(--accent); font-size: 1rem; }
@@ -203,7 +244,9 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 @keyframes pulse { 50% { opacity: .35; transform: scale(.78); } }
 
 /* ---------- chat ---------- */
-#feed { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 12px 16px 8px; }
+#feed { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: calc(var(--nav) + 12px) 16px 8px; }
+#next { margin: 26px 0 10px; }
+#app #next .row .t2 { display: block; white-space: nowrap; } /* one line: it's a pointer to the next agent, not the list */
 #chat.none #feed::before { content: attr(data-empty); display: block; margin-top: 30vh; color: var(--muted); text-align: center; }
 /* the spinner shows only if the answer takes a while: no flicker on a fast network */
 #chat.loading #feed::before { content: ""; display: block; width: 22px; height: 22px; margin: 30vh auto 0; border: 2.5px solid var(--line);
@@ -286,8 +329,7 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
   margin: 0 0 12px; padding: 12px; border-radius: 12px; background: var(--code);
   font: .68rem/1.38 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }
-#down { position: absolute; right: 14px; z-index: 2; width: 44px; height: 44px; border: .5px solid var(--line); border-radius: 50%;
-  background: var(--card); color: var(--text); display: grid; place-items: center; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+#down { position: absolute; right: 14px; z-index: 2; width: 44px; height: 44px; border-radius: 50%; color: var(--text); display: grid; place-items: center; }
 
 #chat footer, #new footer { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 8px 0 max(8px, env(safe-area-inset-bottom));
   background: var(--bar); border-top: .5px solid var(--line); }
@@ -318,9 +360,9 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .attach { flex: none; border: 0; padding: 0; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; background: var(--card2); color: var(--text); cursor: pointer; }
 
 /* ---------- settings and new agent ---------- */
-.scroll { flex: 1; overflow-y: auto; padding: 8px 16px calc(env(safe-area-inset-bottom) + 34px); }
+.scroll { flex: 1; overflow-y: auto; padding: calc(var(--nav) + 8px) 16px calc(env(safe-area-inset-bottom) + 34px); }
 .scroll h3 { margin: 24px 16px 8px; }
-.group { background: var(--card); border-radius: 14px; overflow: hidden; }
+.group { background: var(--card); border-radius: 18px; overflow: hidden; }
 .cell { position: relative; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 46px; padding: 6px 16px;
   border: 0; background: none; text-align: left; font-size: 1rem; }
 .cell[hidden] + .cell::before { display: none; }
@@ -375,7 +417,8 @@ dialog[open] { animation: sheet .32s var(--ease); }
 dialog[open]::backdrop { animation: fade .25s; }
 @keyframes sheet { from { transform: translateY(100%); } }
 dialog form { display: flex; flex-direction: column; gap: 8px; }
-dialog .group { border-radius: 16px; }
+dialog .group { border-radius: 20px; }
+#mTitle { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 dialog .cell { min-height: 54px; justify-content: center; text-align: center; }
 dialog .cell.row2 { justify-content: flex-start; text-align: left; }
 
@@ -388,6 +431,7 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
   #app.settings #settings { visibility: visible; }
   #feed > * { max-width: 760px; margin-left: auto; margin-right: auto; }
   #feed > .m.user { margin-right: max(0px, calc((100% - 760px) / 2)); }
+  #next { display: none; } /* the list is right there, on the left */
   #back { visibility: hidden; }
 }
 #chat.none .nav > *, #chat.none footer { visibility: hidden; }
@@ -445,11 +489,9 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
   <section id="list">
     <header class="top">
       <h1 data-t="agents"></h1>
-      <a class="round accent" href="#/new" data-t-aria="newAgent"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></a>
       <a class="round" href="#/settings" data-t-aria="settings"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></a>
     </header>
     <p class="macline none" id="macLine"><i></i><span></span></p>
-    <div class="chips" id="filters"></div>
     <div class="card" id="pushCard" hidden>
       <b data-t="pushTitle"></b>
       <p data-t="pushText"></p>
@@ -469,6 +511,14 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
         <p><span data-t="pairingCode"></span><span id="macCode"></span></p>
       </div>
     </div>
+    <nav class="dock">
+      <div class="glass" id="filters" hidden>
+        <button data-f="all"><span data-t="filterAll"></span><b></b></button>
+        <button data-f="wait"><span data-t="filterWait"></span><b></b></button>
+        <button data-f="work"><span data-t="filterWork"></span><b></b></button>
+      </div>
+      <a class="fab" href="#/new" data-t-aria="newAgent"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></a>
+    </nav>
   </section>
 
   <section id="chat" class="none">
@@ -482,6 +532,7 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
       <div id="msgs"></div>
       <div id="card" hidden></div>
       <pre id="screen" hidden></pre>
+      <div class="sec compact" id="next" hidden><h3><span data-t="waitingForYou"></span><span id="nextN"></span></h3><div class="rows" id="nextRows"></div></div>
     </main>
     <button id="down" hidden data-t-aria="toBottom"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M19 12l-7 7-7-7"/></svg></button>
     <footer>
@@ -605,6 +656,7 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
 <dialog id="menu">
   <form method="dialog">
     <div class="group">
+      <div class="cell row2"><span><b id="mTitle"></b><small id="mSub"></small></span></div>
       <div class="cell row2"><span data-t="mute"></span><button type="button" class="switch" role="switch" id="mMute" data-t-aria="mute"></button></div>
       <div class="cell row2"><span data-t="notifyAtMac"></span><button type="button" class="switch" role="switch" id="mAlways" data-t-aria="notifyAtMac"></button></div>
     </div>
@@ -616,9 +668,9 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
   </form>
 </dialog>
 <!-- the version in the URL: the page always loads its own scripts, not ones stuck in a cache -->
-<script src="/err.js?v=7"></script>
-<script src="/i18n.js?v=7"></script>
-<script src="/render.js?v=7"></script>
-<script src="/app.js?v=7"></script>
+<script src="/err.js?v=8"></script>
+<script src="/i18n.js?v=8"></script>
+<script src="/render.js?v=8"></script>
+<script src="/app.js?v=8"></script>
 </body>
 </html>

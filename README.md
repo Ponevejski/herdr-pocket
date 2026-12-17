@@ -88,12 +88,15 @@ sleeps as usual.
 - **List.** "Waiting for you" at the top — agents that asked something or finished — then agents grouped by project.
   The ring around the icon is the status; under the name — what the agent is doing right now or how it finished;
   on the right — how long it has been working. Agents that wait for you show two lines of their question or answer
-  and a mark on the icon: `?` — asked, `✓` — finished. Filters: all, waiting, working. The line under the title shows whether
-  the Mac is online and its battery. The number on the app icon is how many agents are waiting for you.
+  and a mark on the icon: `?` — asked, `✓` — finished. The dock at the bottom holds the filters (all, waiting, working)
+  and "+". The line under the title shows whether the Mac is online and its battery. The list opens at once with what it
+  showed last time and refreshes a moment later; when an agent changes state, its row glides to the new place.
+  **Long-press a row** (right-click on the Mac) for the agent's actions without opening it — opening marks it as read.
 - **Chat.** Agent messages, your messages, collapsed tool calls (tap "+12 more" to expand) and file edits as diffs
   (tap "app.js +3 −1"). "Load earlier" goes deeper into history; the ↓ button jumps to new messages.
   A finished agent opens at the start of its answer when the answer is longer than the screen. The time appears above
   a message after a pause; code blocks have a copy button. Text you typed but didn't send is kept for each agent.
+  When other agents wait for you, the next one is shown right under the conversation — one tap and you're there.
   The chat comes from Claude Code's transcript files, so only Claude agents have it; others open the terminal screen.
 - **The agent asks a question or wants permission.** A card with the options as buttons appears — a tap answers
   right away, like pressing the number in the terminal. "Your own answer…" sends free text. Typing into the regular
@@ -105,7 +108,11 @@ sleeps as usual.
   and reads the image itself. The file is outside the project, so an agent in manual permission mode asks once.
 - **Tap the chat title** to mute the agent, notify even while you're at the Mac, rename it (the name is shown only in
   the app) or close the agent.
-- **New agent** — "+" in the list: a recent project or any folder, Claude Code or Codex, a task (photos allowed),
+- **Notifications** come when an agent finishes or asks something — unless it's on the phone's screen at that moment.
+  The number on the app icon is how many of them you haven't opened. iOS has no silent push, so the icon and the lock
+  screen catch up when the next notification arrives or when you open the app: notifications about agents you've
+  read, or answered on the Mac, are removed then.
+- **New agent** — "+" in the dock: a recent project or any folder, Claude Code or Codex, a task (photos allowed),
   "plan first". The agent starts in a new herdr tab in that project's workspace.
 - **Screen.** The button in the top right shows the agent's terminal as is, in color, with keys `1 2 3 ⏎ esc ↑ ↓ …`.
 - **Stop** is the same as Esc in the terminal.

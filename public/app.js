@@ -3,6 +3,8 @@ const $ = id => document.getElementById(id);
 const { esc, md, ansi, tidy } = R;
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const touch = matchMedia('(pointer: coarse)');
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const EASE = 'cubic-bezier(.2, .9, .25, 1)';
 const wide = matchMedia('(min-width: 900px)'); // iPad and wide windows: list and chat side by side
 const SCREEN_TAIL = 28; // how many terminal lines to show under the chat when the agent is waiting but there's no card
 const POLL_MS = 1500, PAGE = 60;
@@ -52,14 +54,15 @@ let mv = '', limit = PAGE, keepBottom = null;
 let pending = [];    // sent messages that aren't in the conversation yet
 let known = [], lastList = null, mac = null, filter = 'all';
 let busy = false, again = false, lost = false, unpaired = false, locked = false, inBrowser = false;
+let poll = null, fails = 0; // the running poll (it can be cancelled) and how many failed in a row
 let reopened = false; // back in a chat that's already loaded — by navigation or from the background
 let ticks = 0;
-let settings = null, devices = [], me = null;
+let settings = null, devices = null, me = null;
 
-async function api(path, body, { raw, timeout = 15000 } = {}) {
-  const post = body !== undefined;
+async function api(path, body, { raw, timeout = 15000, signal } = {}) {
+  const post = body !== undefined, limit = AbortSignal.timeout(timeout);
   const r = await fetch('/api/' + path, {
-    signal: AbortSignal.timeout(timeout),
+    signal: signal && AbortSignal.any ? AbortSignal.any([signal, limit]) : limit, // AbortSignal.any — iOS 17.4+; before that only the time limit
     // the server answers (errors, notes in the list) in our language
     headers: { 'X-Lang': lang(), ...(post && { 'Content-Type': raw ? body.type || 'image/jpeg' : 'application/json' }) },
     ...(post && { method: 'POST', body: raw ? body : JSON.stringify(body) }),
@@ -83,6 +86,18 @@ function banner(text, sticky, ok) { // ok — a neutral note ("Copied"); otherwi
   if (text && !sticky) bannerTimer = setTimeout(() => { $('banner').hidden = true; }, 4000);
 }
 const sw = (el, on) => el.setAttribute('aria-checked', !!on);
+// Don't touch the DOM needlessly: text selection, taps and animations survive polling.
+const put = (el, html) => { if (el._html !== html) el.innerHTML = el._html = html; };
+// Put els into box in this order, moving only what's out of place; whatever else is in the box goes away.
+function place(box, els) {
+  let at = box.firstChild;
+  for (const el of els) if (el === at) at = at.nextSibling; else box.insertBefore(el, at);
+  while (at) { const next = at.nextSibling; at.remove(); at = next; }
+}
+// iOS gives the web no vibration API, but a native switch ticks when it flips — so flip an invisible one. Elsewhere this does nothing.
+const hapticEl = document.body.appendChild(Object.assign(document.createElement('label'), { hidden: true, innerHTML: '<input type="checkbox" switch>' }));
+const haptic = () => hapticEl.click();
+document.addEventListener('click', e => { if (e.target.closest?.('.switch, .opt, .copy, .fab, #send, #filters button, #quick .chip, .seg button')) haptic(); });
 const isOn = id => $(id).getAttribute('aria-checked') === 'true';
 
 // ---------- appearance ----------
@@ -121,49 +136,113 @@ function ago(at) {
 }
 const initials = p => { const w = String(p).split(/[^\p{L}\p{N}]+/u).filter(Boolean); return (w.length > 1 ? w[0][0] + w[1][0] : (w[0] || '?').slice(0, 2)).toUpperCase(); };
 const hue = p => [...String(p)].reduce((h, c) => (h * 31 + c.codePointAt(0)) % 360, 17);
-const avatar = project => `<span class="av" style="--h:${hue(project)}"><svg viewBox="0 0 52 52" aria-hidden="true">`
-  + `<circle class="ring bg" cx="26" cy="26" r="24"/><circle class="ring" cx="26" cy="26" r="24"/></svg><b>${esc(initials(project))}</b></span>`;
+const avIn = p => '<svg viewBox="0 0 52 52" aria-hidden="true"><circle class="ring bg" cx="26" cy="26" r="24"/><circle class="ring" cx="26" cy="26" r="24"/></svg>'
+  + `<b>${esc(initials(p))}</b>`;
+const avatar = p => `<span class="av" style="--h:${hue(p)}">${avIn(p)}</span>`;
 const tilde = p => p.replace(/^\/Users\/[^/]+/, '~');
 
 // a done agent that's already been opened is "seen": it no longer needs attention
+const stOf = a => a.status === 'done' && seen[a.id] === a.seq ? 'seen' : a.status;
 const line = a => a.st === 'blocked' ? a.note
   : a.st === 'done' || a.st === 'seen' ? (a.generic ? t('lineDone') : t('lineDoneSaid', a.note))
   : a.st === 'working' ? (a.doing ? t('lineNow', a.doing) : t('lineWorking'))
   : a.st === 'idle' ? t('lineIdle') : t('lineUnknown');
-const row = a => `<a class="row ${esc(a.st)}" href="#/a/${encodeURIComponent(a.id)}"${a.id === cur ? ' aria-current="page"' : ''}>${avatar(a.project)}`
-  + `<span class="tx"><span class="t1"><b>${esc(a.title)}</b><small>${esc(ago(a.since))}</small></span><span class="t2">${esc(line(a))}</span></span></a>`;
-const ORDER = ['blocked', 'done', 'working', 'seen', 'idle', 'unknown'];
-let listHtml = '';
+const rowIn = a => `<span class="t1"><b>${esc(a.title)}</b><small>${esc(ago(a.since))}</small></span><span class="t2">${esc(line(a))}</span>`;
+const rowHtml = a => `<a class="row ${esc(a.st)}" href="#/a/${encodeURIComponent(a.id)}">${avatar(a.project)}<span class="tx">${rowIn(a)}</span></a>`;
+// A row and a section stay the same elements from poll to poll: the rings keep spinning, a tap never lands on a re-created row,
+// and when the order changes the rows glide to their new places instead of jumping.
+const rowEls = new Map(), secEls = new Map();
+function rowEl(a) {
+  let el = rowEls.get(a.id);
+  if (!el) {
+    rowEls.set(a.id, el = document.createElement('a'));
+    el.href = '#/a/' + encodeURIComponent(a.id);
+    el.dataset.id = a.id;
+    el.innerHTML = '<span class="av"></span><span class="tx"></span>';
+  }
+  el.className = 'row ' + a.st;
+  if (a.id === cur) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
+  el.firstChild.style.setProperty('--h', hue(a.project));
+  put(el.firstChild, avIn(a.project));
+  put(el.lastChild, rowIn(a));
+  return el;
+}
+function secEl(key, title, n = '') {
+  let el = secEls.get(key);
+  if (!el) {
+    secEls.set(key, el = document.createElement('div'));
+    el.className = 'sec';
+    el.innerHTML = '<h3><span></span><span></span></h3><div class="rows"></div>';
+  }
+  const [name, count] = el.firstChild.children;
+  if (name.textContent !== title) name.textContent = title;
+  count.textContent = n;
+  return el;
+}
+const ORDER = ['blocked', 'done', 'working', 'seen', 'idle', 'unknown'], FILTERS = ['all', 'wait', 'work'];
+let waiting = [], listSig; // who waits for you, in list order; and the list's last layout: which rows in which sections
 function renderList(d) {
   lastList = d;
   known = d.agents;
   mac = d.mac;
-  const list = known.map(a => ({ ...a, st: a.status === 'done' && seen[a.id] === a.seq ? 'seen' : a.status }))
-    .sort((x, y) => ORDER.indexOf(x.st) - ORDER.indexOf(y.st) || (y.since || 0) - (x.since || 0));
-  const waiting = list.filter(a => a.st === 'blocked' || a.st === 'done'), working = list.filter(a => a.st === 'working');
-  const pick = filter === 'wait' ? waiting : filter === 'work' ? working : list;
+  const list = known.map(a => ({ ...a, st: stOf(a) })).sort((x, y) => ORDER.indexOf(x.st) - ORDER.indexOf(y.st) || (y.since || 0) - (x.since || 0));
+  waiting = list.filter(a => a.st === 'blocked' || a.st === 'done');
+  const working = list.filter(a => a.st === 'working'), pick = filter === 'wait' ? waiting : filter === 'work' ? working : list;
   const top = filter === 'all' ? waiting : [], groups = new Map();
   for (const a of pick) if (!top.includes(a)) groups.set(a.project, [...groups.get(a.project) || [], a]);
-  const sec = (title, items, count) => `<div class="sec"><h3><span>${esc(title)}</span>${count ? `<span>${items.length}</span>` : ''}</h3>`
-    + `<div class="rows">${items.map(row).join('')}</div></div>`;
-  const html = (top.length ? sec(t('waitingForYou'), top) : '') + [...groups].map(([p, items]) => sec(p, items, true)).join('');
-  if (html !== listHtml) $('groups').innerHTML = listHtml = html; // don't touch the DOM needlessly: otherwise a tap lands on a re-created element
-  const chips = [['all', t('filterAll', list.length)], ['wait', t('filterWait', waiting.length)], ['work', t('filterWork', working.length)]]
-    .map(([f, label]) => `<button class="chip" data-f="${f}" aria-pressed="${filter === f}">${label}</button>`).join('');
-  if ($('filters')._html !== chips) $('filters').innerHTML = $('filters')._html = chips;
+  const secs = [...(top.length ? [['!', t('waitingForYou'), top]] : []), ...[...groups].map(([p, items]) => ['p:' + p, p, items, items.length])];
+  const sig = secs.map(([key, , items]) => key + '=' + items.map(a => a.id)).join('|');
+  // the layout changed while the list is on screen: remember where the rows were
+  const from = listSig != null && sig !== listSig && !$('list').inert && !document.hidden && !calm.matches
+    && new Map([...rowEls.values()].filter(el => el.isConnected).map(el => [el, el.getBoundingClientRect().top]));
+  listSig = sig;
+  place($('groups'), secs.map(([key, title, items, n]) => {
+    const el = secEl(key, title, n);
+    place(el.lastChild, items.map(rowEl));
+    return el;
+  }));
+  for (const [id, el] of rowEls) if (!el.isConnected) rowEls.delete(id);
+  for (const [key, el] of secEls) if (!el.isConnected) secEls.delete(key);
+  if (from) for (const el of rowEls.values()) { // …and let them glide from there; a new row fades in
+    const was = from.get(el), dy = was - el.getBoundingClientRect().top, zIndex = dy > 0 ? 1 : 0; // the row that moves up goes over the others
+    if (was == null) el.animate([{ opacity: 0, transform: 'scale(.96)' }, { opacity: 1, transform: 'none' }], { duration: 320, easing: EASE });
+    else if (dy) el.animate([{ transform: `translateY(${dy}px)`, zIndex }, { transform: 'none', zIndex }], { duration: 420, easing: EASE });
+  }
+  [list, waiting, working].forEach((x, i) => {
+    const b = $('filters').children[i];
+    b.lastChild.textContent = x.length;
+    b.setAttribute('aria-pressed', filter === FILTERS[i]);
+  });
+  $('filters').style.setProperty('--i', FILTERS.indexOf(filter));
+  $('filters').classList.toggle('alert', !!waiting.length);
   $('filters').hidden = !list.length;
   $('empty').hidden = !!pick.length;
   $('empty').textContent = list.length ? t('emptyFilter') : t('noAgents');
   macLine();
-  badge(d.unread ?? waiting.length); // the same count the notifications set: unread ones
+  if (d.unread != null) badge(d.unread); // the same count the notifications set: unread ones
   // in a chat, the back button shows how many other agents wait — like unread chats in a messenger
   const others = waiting.filter(a => a.id !== cur).length;
   $('backN').textContent = others;
   $('backN').hidden = !others;
   $('backLabel').hidden = !!others;
-  for (const id in drafts) if (!known.some(a => a.id === id)) delete drafts[id];
 }
-$('filters').addEventListener('click', e => { const f = e.target.closest('.chip')?.dataset.f; if (f && lastList) { filter = f; renderList(lastList); } });
+$('filters').addEventListener('click', e => { const f = e.target.closest('button')?.dataset.f; if (f && lastList) { filter = f; renderList(lastList); } });
+
+// Long-press on a row (right-click on the Mac): the agent's actions without opening the chat — opening would mark it as read.
+let pressT = 0, pressed = false, pressXY = [0, 0];
+$('groups').addEventListener('touchstart', e => {
+  const r = e.target.closest('.row'), tc = e.touches[0];
+  pressed = false;
+  pressXY = [tc.clientX, tc.clientY];
+  clearTimeout(pressT);
+  pressT = r && e.touches.length === 1 && setTimeout(() => { pressed = true; haptic(); openMenu(r.dataset.id); }, 450);
+}, { passive: true });
+$('groups').addEventListener('touchmove', e => {
+  if (Math.hypot(e.touches[0].clientX - pressXY[0], e.touches[0].clientY - pressXY[1]) > 10) clearTimeout(pressT); // it's a scroll
+}, { passive: true });
+$('groups').addEventListener('touchend', e => { clearTimeout(pressT); if (pressed) e.preventDefault(); }); // or the lifted finger would tap what's under it
+$('groups').addEventListener('touchcancel', () => clearTimeout(pressT));
+$('groups').addEventListener('contextmenu', e => { const r = e.target.closest('.row'); if (r) { e.preventDefault(); openMenu(r.dataset.id); } });
 
 const power = m => [m.battery != null && `${m.battery}%`, m.charging ? t('charging') : m.power ? t('onPower') : m.battery != null && t('onBattery')].filter(Boolean).join(' · ');
 function macLine() {
@@ -216,18 +295,13 @@ function groups() {
 // Update only the blocks that changed: text selection and expanded blocks survive polling.
 function renderMsgs() {
   const box = $('msgs'), old = new Map([...box.children].map(el => [el.dataset.key, el]));
-  let prev = null;
-  for (const g of groups()) {
-    let el = old.get(g.key);
-    if (el) old.delete(g.key);
-    else { el = document.createElement('div'); el.dataset.key = g.key; }
-    if (el._html !== g.html) el.innerHTML = el._html = g.html;
+  place(box, groups().map(g => {
+    const el = old.get(g.key) || document.createElement('div');
+    el.dataset.key = g.key;
+    put(el, g.html);
     el.className = g.cls;
-    const at = prev ? prev.nextSibling : box.firstChild;
-    if (el !== at) box.insertBefore(el, at);
-    prev = el;
-  }
-  old.forEach(el => el.remove());
+    return el;
+  }));
 }
 
 // An agent's question or permission request is shown as a card with buttons. The server scraped the options from the terminal screen.
@@ -288,8 +362,14 @@ function renderAgent() {
   $('keys').hidden = !showScreen;
   if (showScreen) {
     const text = tidy(a.screen), html = ansi(full ? text : text.split('\n').slice(-SCREEN_TAIL).join('\n'), isDark());
-    if ($('screen')._html !== html) $('screen').innerHTML = $('screen')._html = html;
+    put($('screen'), html);
   }
+  // who waits next, right after this conversation: read one, go on to the next without a trip to the list
+  // (not while this one waits itself: its question comes first)
+  const rest = full || blocked ? [] : waiting.filter(x => x.id !== a.id);
+  $('next').hidden = !rest.length;
+  $('nextN').textContent = rest.length > 1 ? rest.length : '';
+  put($('nextRows'), rest.slice(0, 1).map(rowHtml).join(''));
   $('status').hidden = a.status !== 'working';
   $('statusText').textContent = a.since ? t('workingFor', ago(a.since)) : t('working');
   $('quick').hidden = blocked || full || !quick().length;
@@ -310,11 +390,20 @@ function downBtn() {
 }
 feed.addEventListener('scroll', () => { pinned = nearBottom(); downBtn(); }, { passive: true });
 $('down').addEventListener('click', () => feed.scrollTo({ top: feed.scrollHeight, behavior: 'smooth' }));
+$('next').addEventListener('click', e => { // the next agent replaces this one: "back" still leads to the list
+  const r = e.target.closest('.row');
+  if (r) { e.preventDefault(); location.replace(r.getAttribute('href')); }
+});
 $('more').addEventListener('click', () => { limit += PAGE; mv = ''; keepBottom = feed.scrollHeight - feed.scrollTop; tick(true); });
 
-async function loadAgent(force) {
-  const id = cur, d = await api(`agents/${encodeURIComponent(id)}?mv=${encodeURIComponent(mv)}&n=${limit}`);
+// A message was just sent: the agent counts as working at once, until herdr notices it itself (its seq changes) or five seconds pass.
+let sent = {};
+const hold = a => { if (a.id === sent.id && a.seq === sent.seq && Date.now() - sent.at < 5000 && ['done', 'idle'].includes(a.status)) Object.assign(a, { status: 'working', since: sent.at }); };
+
+async function loadAgent(force, get) {
+  const id = cur, d = await get(`agents/${encodeURIComponent(id)}?mv=${encodeURIComponent(mv)}&n=${limit}`);
   if (id !== cur) return; // another agent was opened while we waited for the response
+  hold(d);
   const fresh = !agent || (reopened && 'messages' in d); // just opened — or came back and there's something new
   if ('messages' in d) msgs = d.messages;
   mv = d.mv;
@@ -322,16 +411,20 @@ async function loadAgent(force) {
   const recent = (msgs || []).slice(-12);
   pending = pending.filter(p => Date.now() - p.at < 600000 && !recent.some(m => m.role === 'user' && m.text.trim() === p.text));
   markSeen(id, d.seq);
+  // this agent's line in the list is as fresh as its chat: going back shows no stale status
+  const k = known.find(a => a.id === id);
+  if (k) for (const f of ['status', 'seq', 'title', 'note', 'generic', 'doing', 'since']) k[f] = d[f];
+  if (d.unread != null) badge(d.unread); // read: the icon badge drops right away, not at the next list refresh
   // go to the end after opening or sending; when just watching — only if already there and something was added.
   // Came back and nothing changed — stay where the reading stopped.
   const jump = fresh || (force && !reopened), near = nearBottom(), was = room();
   reopened = false;
   renderAgent();
-  const tail = $('msgs').lastElementChild;
+  const tail = $('msgs').lastElementChild, lead = parseFloat(getComputedStyle(feed).paddingTop); // lead: the header lies over the top of the feed
   if (keepBottom != null) { feed.scrollTop = feed.scrollHeight - keepBottom; keepBottom = null; } // "load earlier": the screen doesn't jump
-  // a finished agent opens at the start of its answer when the answer doesn't fit the screen: read it from the top
-  else if (fresh && ['done', 'idle'].includes(d.status) && tail?.classList.contains('assistant') && tail.offsetHeight > feed.clientHeight - 24)
-    feed.scrollTop = tail.offsetTop - feed.offsetTop - 12;
+  // a finished agent opens at the end — or at the start of its answer, if the end would cut that off: read it from the top
+  else if (fresh && ['done', 'idle'].includes(d.status) && tail?.classList.contains('assistant'))
+    feed.scrollTop = Math.min(room(), tail.offsetTop - feed.offsetTop - lead);
   else if (jump || (near && room() !== was)) toBottom();
   pinned = nearBottom(); // right away, not from the scroll event: the feed may be resized before the event arrives
   downBtn();
@@ -341,14 +434,24 @@ async function tick(force) {
   if (SETUP || document.hidden || unpaired || locked) return;
   if (busy) { again = again || !!force; return; }
   busy = true;
+  const { signal } = poll = new AbortController(), get = path => api(path, undefined, { signal, timeout: 8000 });
   try {
-    if (cur) await loadAgent(force);
-    // in a chat on the phone the list is needed only for the count on the back button: refresh it every fourth time
-    if (!cur || wide.matches || ticks++ % 4 === 0) renderList(await api('agents'));
+    if (cur) await loadAgent(force, get);
+    // in a chat on the phone the list is needed only for the others who wait: refresh it every fourth time
+    if (!cur || wide.matches || ticks++ % 4 === 0) {
+      const d = await get('agents');
+      d.agents.forEach(hold);
+      renderList(d);
+      keep('list', d.lock ? null : { agents: d.agents }); // the next launch starts from this list instead of an empty screen; behind Face ID nothing is kept
+      for (const id in drafts) if (!known.some(a => a.id === id)) delete drafts[id];
+    }
+    tidyNotes();
+    fails = 0;
     if (lost) { lost = false; banner(''); macLine(); }
   } catch (e) {
-    if (e.code === 'agent_not_found') back();
-    else if (e.code !== 'unpaired' && e.code !== 'locked') {
+    if (signal.aborted) {} // the app came back from the background and dropped this request: the next one is on its way
+    else if (e.code === 'agent_not_found') back();
+    else if (e.code !== 'unpaired' && e.code !== 'locked' && ++fails > 1) { // one lost request on a mobile network isn't "the Mac is gone"
       lost = true;
       macLine();
       if (cur) banner(e.code !== 'http' ? e.message : t('macLostShort'), true);
@@ -512,8 +615,10 @@ input.addEventListener('keydown', e => { // on the mac Enter sends, on the phone
 });
 
 async function sendText(text) {
-  const id = cur, p = { text, at: Date.now() };
-  if (msgs) { pending.push(p); renderAgent(); toBottom(); }
+  const id = cur, p = { text, at: Date.now() }, was = agent && { status: agent.status, since: agent.since };
+  if (msgs) pending.push(p);
+  sent = { id, at: p.at, seq: agent?.seq };
+  if (agent) { hold(agent); renderAgent(); toBottom(); }
   try {
     // the agent was waiting in a dialog — the server will close the dialog and send the message
     await api(`agents/${encodeURIComponent(id)}/prompt`, { text }, { timeout: 20000 });
@@ -521,7 +626,8 @@ async function sendText(text) {
     return true;
   } catch (err) {
     pending = pending.filter(x => x !== p);
-    if (id === cur && agent) renderAgent();
+    sent = {};
+    if (id === cur && agent) { Object.assign(agent, was); renderAgent(); }
     fail(err, t('notSent'));
     return false;
   }
@@ -614,36 +720,48 @@ $('pastePhoto').addEventListener('click', async () => {
   } catch { banner(t('clipboardBlocked')); }
 });
 
-// ---------- agent actions: tap on the title ----------
-async function toggleIn(key, id) {
+// ---------- agent actions: tap on the chat title or long-press in the list ----------
+// The switch flips at once; if the Mac doesn't confirm, it flips back.
+async function toggleIn(key, id, btn) {
   settings ||= await api('settings');
-  const list = settings[key].includes(id) ? settings[key].filter(x => x !== id) : [...settings[key], id];
-  await api('settings', { [key]: list });
-  settings = { ...settings, [key]: list };
-  return list.includes(id);
+  const was = settings[key], on = !was.includes(id);
+  settings[key] = on ? [...was, id] : was.filter(x => x !== id);
+  sw(btn, on);
+  try { await api('settings', { [key]: settings[key] }); } catch (e) { settings[key] = was; sw(btn, !on); throw e; }
 }
-$('head').addEventListener('click', () => {
-  if (!agent) return;
-  sw($('mMute'), agent.muted);
-  sw($('mAlways'), agent.always);
+let menuA = null; // the agent the sheet is about
+function openMenu(id) {
+  const a = known.find(x => x.id === id);
+  if (!a || $('menu').open) return;
+  menuA = a;
+  $('mTitle').textContent = a.title;
+  $('mSub').textContent = a.project;
+  const paint = () => { sw($('mMute'), settings?.muted.includes(id)); sw($('mAlways'), settings?.always.includes(id)); };
+  paint(); // from what's known since launch, at once — and again when the Mac answers
   $('menu').showModal();
-});
-for (const [btn, key] of [['mMute', 'muted'], ['mAlways', 'always']]) $(btn).addEventListener('click', async () => {
-  try { agent[key] = await toggleIn(key, cur); sw($(btn), agent[key]); } catch (e) { fail(e); }
-});
+  document.activeElement?.blur(); // the sheet focuses its first switch and draws a ring around it
+  api('settings').then(v => { settings = v; if (menuA === a) paint(); }, () => {});
+}
+$('head').addEventListener('click', () => openMenu(cur));
+for (const [btn, key] of [['mMute', 'muted'], ['mAlways', 'always']]) $(btn).addEventListener('click', () => toggleIn(key, menuA.id, $(btn)).catch(fail));
 $('mRename').addEventListener('click', async () => {
-  const name = prompt(t('renamePrompt'), agent.title);
+  const name = prompt(t('renamePrompt'), menuA.title);
   if (name === null) return;
-  try { await api(`agents/${encodeURIComponent(cur)}/rename`, { name }); $('menu').close(); tick(true); } catch (e) { fail(e); }
+  try { await api(`agents/${encodeURIComponent(menuA.id)}/rename`, { name }); $('menu').close(); tick(true); } catch (e) { fail(e); }
 });
 $('mClose').addEventListener('click', async () => {
-  if (!confirm(t('closeConfirm', agent.title))) return;
-  try { await api(`agents/${encodeURIComponent(cur)}/close`, {}); $('menu').close(); back(); } catch (e) { fail(e); }
+  if (!confirm(t('closeConfirm', menuA.title))) return;
+  try {
+    await api(`agents/${encodeURIComponent(menuA.id)}/close`, {});
+    $('menu').close();
+    if (menuA.id === cur) back(); else tick(true);
+  } catch (e) { fail(e); }
 });
 
 // ---------- settings ----------
 async function openSettings() {
   renderUiSettings();
+  if (settings) renderSettings(); // known since launch: the switches are right at once and don't flip a moment later
   try {
     [settings, devices] = await Promise.all([api('settings'), api('devices')]);
     me = devices.find(d => d.me);
@@ -668,7 +786,7 @@ function renderSettings() {
   sw($('sLock'), me?.lock);
   $('sLockMin').value = me?.lockMin || 5;
   const when = at => { const a = ago(at); return !a ? '' : a === t('now') ? t('seenJustNow') : a === t('yesterday') ? t('seenYesterday') : t('seenAgo', a); };
-  $('devices').innerHTML = devices.map(d => `<div class="cell"><span class="devic">${ICON[d.name === 'iPad' ? 'ipad' : d.name === 'Mac' ? 'mac' : 'phone']}</span>`
+  if (devices) $('devices').innerHTML = devices.map(d => `<div class="cell"><span class="devic">${ICON[d.name === 'iPad' ? 'ipad' : d.name === 'Mac' ? 'mac' : 'phone']}</span>`
     + `<span>${esc(d.name)}<small>${esc(d.me ? t('thisDevice') : when(d.seen))}</small></span>`
     + (d.me ? '' : `<button class="link danger" data-dev="${esc(d.id)}">${esc(t('removeDevice'))}</button>`) + '</div>').join('')
     || `<div class="cell"><span class="val">${esc(t('noDevices'))}</span></div>`;
@@ -692,7 +810,6 @@ function relang() {
   renderUiSettings();
   if (settings) renderSettings();
   renderQuick();
-  listHtml = $('filters')._html = '';
   if (lastList) renderList(lastList);
   if (agent) { $('card')._key = ''; renderAgent(); }
   tick(true);
@@ -706,7 +823,7 @@ $('settings').addEventListener('click', async e => {
       sw(b, settings[b.dataset.s]);
       await api('settings', { [b.dataset.s]: settings[b.dataset.s] });
     } else if (b.dataset.mute) {
-      sw(b, await toggleIn('muted', b.dataset.mute));
+      await toggleIn('muted', b.dataset.mute, b);
       $('mutedVal').textContent = mutedVal();
     } else if (b.id === 'sQuiet') {
       settings.quiet = settings.quiet ? '' : `${$('qFrom').value || '23:00'}-${$('qTo').value || '08:00'}`;
@@ -856,6 +973,18 @@ async function initPush() {
   if (IS_MAC) { $('pushCell').hidden = true; return; } // notifications are for the phone
   if (!('PushManager' in window)) { $('homeCard').hidden = STANDALONE; $('pushCell').hidden = true; return; } // iOS allows push only for an app added to the Home Screen
   await paintPush();
+  // Tell the Mac this phone is still subscribed: if the Mac lost the subscription, notifications would stop while the switch says "on".
+  // If the push service no longer accepts it, the switch goes off — honestly.
+  const sub = await reg.pushManager.getSubscription();
+  if (sub) api('push/subscribe', sub.toJSON()).catch(e => e.code === 'push_failed' && sub.unsubscribe().then(paintPush));
+}
+// A notification about an agent that's open here or no longer waits (answered on the Mac) is stale: off the lock screen it goes.
+let noteSig;
+function tidyNotes() {
+  const wait = waiting.filter(a => a.id !== cur).map(a => a.id), sig = cur + '|' + wait;
+  if (!reg?.getNotifications || sig === noteSig) return;
+  noteSig = sig;
+  reg.getNotifications().then(ns => ns.forEach(n => { if (n.tag !== 'herdr' && !wait.includes(n.tag)) n.close(); })).catch(() => {});
 }
 async function paintPush() {
   if (IS_MAC || !reg?.pushManager) return;
@@ -887,7 +1016,17 @@ applyLang();
 applyUi();
 renderQuick();
 addEventListener('hashchange', route);
-document.addEventListener('visibilitychange', () => { reopened = !!cur; tick(); });
+// Back from the background: refresh everything at once. A request that hung there is dropped instead of waited for.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  reopened = !!cur;
+  ticks = 0;
+  noteSig = null;
+  if (busy) { again = true; poll.abort(); } else tick(true);
+});
 setInterval(tick, POLL_MS);
+const lastTime = local('list'); // what the list looked like last time — at once; the fresh one replaces it in a moment
+if (lastTime && !SETUP) renderList(lastTime);
 route();
 initPush().catch(() => {});
+if (!SETUP) api('settings').then(v => { settings = v; }, () => {}); // for the settings screen and the agent menu: ready before they open

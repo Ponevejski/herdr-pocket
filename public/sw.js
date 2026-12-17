@@ -1,6 +1,6 @@
 // Service worker: notifications and offline launch. When the mac is unreachable (phone away from home),
 // the app still opens from cache and honestly says the mac isn't responding, instead of a Safari error.
-const SHELL = 'shell-v6', FILES = ['/', '/app.js', '/render.js', '/err.js', '/i18n.js', '/icon.png', '/manifest.webmanifest'];
+const SHELL = 'shell-v7', FILES = ['/', '/app.js', '/render.js', '/err.js', '/i18n.js', '/icon.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', e => {
   self.skipWaiting();
@@ -29,6 +29,9 @@ self.addEventListener('push', e => {
   e.waitUntil(Promise.all([
     self.registration.showNotification(d.title || 'Herdr', { body: d.body || 'Агент ждёт тебя', tag: d.id || 'herdr', data: d.id || null }),
     d.badge != null && self.navigator.setAppBadge ? self.navigator.setAppBadge(d.badge).catch(() => {}) : null,
+    // iOS has no silent push, so each new notification also tidies up: ones about agents that no longer wait
+    // (answered on the Mac, read in the app) leave the lock screen
+    Array.isArray(d.unread) && self.registration.getNotifications().then(ns => ns.forEach(n => { if (n.tag !== 'herdr' && !d.unread.includes(n.tag)) n.close(); })).catch(() => {}),
   ]));
 });
 

@@ -23,7 +23,7 @@ const I18N = {
     lockHint: 'Herdr закрывается, если им какое-то время не пользоваться. Время — в настройках.',
     // list
     agents: 'Агенты', newAgent: 'Новый агент', settings: 'Настройки', waitingForYou: 'Ждут тебя',
-    filterAll: n => `Все ${n}`, filterWait: n => `Ждут ${n}`, filterWork: n => `Работают ${n}`,
+    filterAll: 'Все', filterWait: 'Ждут', filterWork: 'Работают',
     emptyFilter: 'Здесь пусто', noAgents: 'В herdr сейчас нет агентов. Нажми «+», чтобы запустить.',
     lineDone: 'Готово', lineDoneSaid: s => `Готово: ${s}`, lineNow: s => `Сейчас: ${s}`, lineWorking: 'Работает', lineIdle: 'Свободен', lineUnknown: 'Нет данных',
     macOnline: 'Мак на связи', charging: 'заряжается', onPower: 'от сети', onBattery: 'от батареи',
@@ -92,7 +92,7 @@ const I18N = {
     locked: 'Locked', unlock: 'Unlock with Face ID',
     lockHint: 'Herdr locks after a while without use. Set the time in settings.',
     agents: 'Agents', newAgent: 'New agent', settings: 'Settings', waitingForYou: 'Waiting for you',
-    filterAll: n => `All ${n}`, filterWait: n => `Waiting ${n}`, filterWork: n => `Working ${n}`,
+    filterAll: 'All', filterWait: 'Waiting', filterWork: 'Working',
     emptyFilter: 'Nothing here', noAgents: 'No agents in herdr right now. Tap “+” to start one.',
     lineDone: 'Done', lineDoneSaid: s => `Done: ${s}`, lineNow: s => `Now: ${s}`, lineWorking: 'Working', lineIdle: 'Idle', lineUnknown: 'No data',
     macOnline: 'Mac online', charging: 'charging', onPower: 'on power', onBattery: 'on battery',

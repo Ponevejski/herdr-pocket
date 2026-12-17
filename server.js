@@ -265,16 +265,19 @@ function dialog(screen) {
   };
 }
 
-async function detail(id, knownMv, n, lang) {
+const viewing = new Map(); // agent -> when a phone last fetched its chat: what's already on screen needs no notification
+async function detail(id, knownMv, n, lang, dev) {
   const [{ agent }, screen] = await Promise.all([
     herdr('agent', 'get', id),
     run(HERDR, ['agent', 'read', id, '--source', 'recent', '--lines', '200', '--format', 'ansi']),
   ]);
-  const a = view(agent), chat = chatOf(a.sid, n), s = state.settings;
-  if (state.unread.includes(id)) { state.unread = state.unread.filter(x => x !== id); dirty = true; } // opened: read
+  const a = view(agent), chat = chatOf(a.sid, n);
+  if (dev) { // opened on a phone: read. The Mac's own page doesn't count — it can sit open with nobody in front of it
+    viewing.set(id, Date.now());
+    if (state.unread.includes(id)) { state.unread = state.unread.filter(x => x !== id); dirty = true; }
+  }
   return {
-    ...a, ...brief(a, chat?.flat, lang), screen, mv: chat?.mv || '', more: !!chat?.more,
-    muted: s.muted.includes(id), always: s.always.includes(id),
+    ...a, ...brief(a, chat?.flat, lang), screen, mv: chat?.mv || '', more: !!chat?.more, unread: state.unread.length,
     dialog: a.status === 'blocked' ? dialog(await run(HERDR, ['agent', 'read', id, '--source', 'visible', '--format', 'text'])) : null,
     // messages: null — no transcript (not Claude); undefined (key omitted) — the client already has the latest
     ...(chat?.mv === knownMv ? {} : { messages: chat?.messages ?? null }),
@@ -386,13 +389,14 @@ async function watch() {
     const t = track.get(a.id);
     if (!t) track.set(a.id, { status: a.status, ticks: 9, at: Date.now() }); // on server start, don't report old events
     else if (t.status !== a.status) track.set(a.id, { status: a.status, was: t.status, ticks: 0, at: Date.now() });
-    else if (++t.ticks === 1 && wantsAttention(t.was, t.status) && state.subs.length && await wanted(a, state.settings)) {
+    // a phone that fetched the chat after the change has this on screen already — no notification for it
+    else if (++t.ticks === 1 && wantsAttention(t.was, t.status) && state.subs.length && !(viewing.get(a.id) > t.at) && await wanted(a, state.settings)) {
       if (!state.unread.includes(a.id)) { state.unread.push(a.id); dirty = true; }
-      const badge = state.unread.length;
-      push(lang => ({ id: a.id, title: a.title, body: notice(a.status, flatOf(a.sid), lang), badge }));
+      const unread = [...state.unread]; // the phone clears notifications of agents that aren't in this list any more
+      push(lang => ({ id: a.id, title: a.title, body: notice(a.status, flatOf(a.sid), lang), badge: unread.length, unread }));
     }
   }
-  for (const id of track.keys()) if (!list.some(a => a.id === id)) track.delete(id);
+  for (const id of track.keys()) if (!list.some(a => a.id === id)) { track.delete(id); viewing.delete(id); }
 }
 
 // The badge counts unread notifications, like any iOS app. herdr keeps an agent "done" until its pane is focused on the
@@ -690,8 +694,8 @@ async function handle(req, res) {
     const m = p.match(/^\/api\/agents\/([A-Za-z0-9][\w:-]*)(?:\/(prompt|keys|answer|rename|close))?$/);
 
     if (req.method === 'GET') {
-      if (p === '/api/agents') return send(200, { agents: await agents(lang), mac: await mac(), unread: state.unread.length });
-      if (m && !m[2]) return send(200, await detail(m[1], url.searchParams.get('mv'), Math.min(MAX_FLAT, +url.searchParams.get('n') || BLOCKS), lang));
+      if (p === '/api/agents') return send(200, { agents: await agents(lang), mac: await mac(), unread: state.unread.length, lock: !!dev?.key });
+      if (m && !m[2]) return send(200, await detail(m[1], url.searchParams.get('mv'), Math.min(MAX_FLAT, +url.searchParams.get('n') || BLOCKS), lang, dev));
       if (p === '/api/settings') return send(200, state.settings);
       if (p === '/api/devices') return send(200, state.devices.map(d =>
         ({ id: d.id.slice(0, 16), name: d.name, at: d.at, seen: d.seen, me: d === dev, lock: !!d.key, lockMin: d.lockMin || 5 })));
@@ -726,6 +730,7 @@ async function handle(req, res) {
       setSettings(body);
     } else if (p === '/api/devices/remove') {
       state.devices = state.devices.filter(d => d.id.slice(0, 16) !== body.id);
+      state.subs = state.subs.filter(s => !s.dev || state.devices.some(d => d.id === s.dev)); // its notifications go with it
       save();
     } else if (p === '/api/agents/new') {
       return send(200, { id: await startAgent(body) });
@@ -752,11 +757,13 @@ async function handle(req, res) {
       const sub = { endpoint: String(body.endpoint), keys: { p256dh: String(body.keys?.p256dh), auth: String(body.keys?.auth) }, dev: dev?.id, lang };
       if (new URL(sub.endpoint).protocol !== 'https:' || Buffer.from(sub.keys.p256dh, 'base64url').length !== 65)
         return send(400, { error: T('Некорректная подписка', 'Invalid subscription') });
-      // send a test notification right away: if Apple rejects it, the phone finds out now, not when the agent finishes
-      const err = await sendPush(sub, { title: T('Уведомления включены', 'Notifications on'),
+      // a new subscription gets a test notification right away: if Apple rejects it, the phone finds out now, not when the agent
+      // finishes. A known one is the phone confirming at launch that it's still subscribed — nothing to show.
+      const err = !state.subs.some(s => s.endpoint === sub.endpoint) && await sendPush(sub, { title: T('Уведомления включены', 'Notifications on'),
         body: T('Напишу, когда агент закончит или задаст вопрос', 'I’ll let you know when an agent finishes or asks something') });
       if (err) return send(502, { error: T(`Сервис уведомлений не принял: ${err}`, `The push service rejected it: ${err}`), code: 'push_failed' });
-      state.subs = [...state.subs.filter(s => s.endpoint !== sub.endpoint), sub];
+      // one subscription per device: a re-subscribed phone must not get everything twice
+      state.subs = [...state.subs.filter(s => s.endpoint !== sub.endpoint && !(dev && s.dev === dev.id)), sub];
       save();
     } else if (p === '/api/push/unsubscribe') {
       state.subs = state.subs.filter(s => s.endpoint !== body.endpoint);
