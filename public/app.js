@@ -19,6 +19,10 @@ const local = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) ?? 
 const keep = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 const seen = local('seen', {}); // agent -> status seq I've already seen
 const markSeen = (id, seq) => { if (seen[id] !== seq) { seen[id] = seq; keep('seen', seen); } };
+// agent -> text typed but not sent: it survives switching agents and iOS unloading the app.
+// ponytail: keyed by the herdr pane; a pane reused by a new agent while the app was closed inherits the draft
+const drafts = local('drafts', {});
+const draft = text => { if (text) drafts[cur] = text; else delete drafts[cur]; keep('drafts', drafts); };
 const ui = { theme: 'auto', accent: 'orange', size: 2, compact: false, lang: 'auto', quick: null, ...local('ui', {}) };
 const saveUi = () => { keep('ui', ui); applyUi(); };
 
@@ -48,6 +52,8 @@ let mv = '', limit = PAGE, keepBottom = null;
 let pending = [];    // sent messages that aren't in the conversation yet
 let known = [], lastList = null, mac = null, filter = 'all';
 let busy = false, again = false, lost = false, unpaired = false, locked = false, inBrowser = false;
+let reopened = false; // back in a chat that's already loaded — by navigation or from the background
+let ticks = 0;
 let settings = null, devices = [], me = null;
 
 async function api(path, body, { raw, timeout = 15000 } = {}) {
@@ -69,8 +75,9 @@ async function api(path, body, { raw, timeout = 15000 } = {}) {
 const fail = (e, offline = t('noConnection')) => { if (e.code !== 'locked' && e.code !== 'unpaired') banner(e.code !== 'http' ? e.message : offline); };
 
 let bannerTimer;
-function banner(text, sticky) {
+function banner(text, sticky, ok) { // ok — a neutral note ("Copied"); otherwise it's an error, in red
   clearTimeout(bannerTimer);
+  $('banner').classList.toggle('ok', !!ok);
   $('banner').textContent = text || '';
   $('banner').hidden = !text;
   if (text && !sticky) bannerTimer = setTimeout(() => { $('banner').hidden = true; }, 4000);
@@ -99,6 +106,8 @@ const ICON = {
   tool: svg('<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/>'),
   edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
   chev: svg('<path d="M9 18l6-6-6-6"/>', 16, 2.4, 'chev'),
+  down: svg('<path d="M6 9l6 6 6-6"/>', 11, 2.6),
+  copy: svg('<rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>', 17),
   phone: svg('<rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18.5h2"/>', 20, 1.8),
   ipad: svg('<rect x="4" y="2" width="16" height="20" rx="2.5"/><path d="M11 18.5h2"/>', 20, 1.8),
   mac: svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/>', 20, 1.8),
@@ -147,6 +156,12 @@ function renderList(d) {
   $('empty').textContent = list.length ? t('emptyFilter') : t('noAgents');
   macLine();
   badge(d.unread ?? waiting.length); // the same count the notifications set: unread ones
+  // in a chat, the back button shows how many other agents wait — like unread chats in a messenger
+  const others = waiting.filter(a => a.id !== cur).length;
+  $('backN').textContent = others;
+  $('backN').hidden = !others;
+  $('backLabel').hidden = !!others;
+  for (const id in drafts) if (!known.some(a => a.id === id)) delete drafts[id];
 }
 $('filters').addEventListener('click', e => { const f = e.target.closest('.chip')?.dataset.f; if (f && lastList) { filter = f; renderList(lastList); } });
 
@@ -166,7 +181,8 @@ function badge(n) {
 
 // ---------- agent ----------
 function blockHtml(g) {
-  if (g.role === 'assistant') return md(g.text);
+  // md() escapes the agent's text, so a <pre> here can only be its own code block
+  if (g.role === 'assistant') return md(g.text).replace(/<pre>/g, `<pre><button class="copy" aria-label="${esc(t('copy'))}">${ICON.copy}</button>`);
   if (g.role === 'stop') return esc(t('interrupted')); // Esc in the terminal or on the phone
   if (g.role === 'tool') {
     const n = g.items.length;
@@ -180,8 +196,22 @@ function blockHtml(g) {
   // your own photos show as images, like in a messenger
   return esc(g.text).replace(/\[(?:Фото|Photo): [^\]\n]*\/uploads\/([\w-]+\.(?:jpg|png|heic|webp))\]/g, `<img class="uimg" src="/api/uploads/$1" alt="${esc(t('photo'))}">`);
 }
-const groups = () => [...msgs, ...pending.map(p => ({ id: 'p' + p.at, role: 'user pending', text: p.text }))]
-  .map(g => ({ key: g.id, cls: 'm ' + (g.role === 'stop' ? 'note' : g.role), html: blockHtml(g) }));
+// The time goes above a message after a pause of ten minutes or on a new day, like in a messenger.
+function stamp(at) {
+  const d = new Date(at), days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) / 864e5);
+  return (!days ? '' : days === 1 ? t('yesterday') + ' ' : d.toLocaleDateString(lang(), { day: 'numeric', month: 'short' }) + ' ')
+    + d.toLocaleTimeString([], { timeStyle: 'short' }); // the clock follows the phone: 24-hour or AM/PM
+}
+function groups() {
+  const out = [];
+  let prev = 0;
+  for (const g of [...msgs, ...pending.map(p => ({ id: 'p' + p.at, role: 'user pending', text: p.text, at: p.at }))]) {
+    if (g.at && (g.at - prev > 6e5 || new Date(g.at).getDate() !== new Date(prev).getDate())) out.push({ key: 't' + g.id, cls: 'm time', html: esc(stamp(g.at)) });
+    prev = g.at || prev;
+    out.push({ key: g.id, cls: 'm ' + (g.role === 'stop' ? 'note' : g.role), html: blockHtml(g) });
+  }
+  return out;
+}
 
 // Update only the blocks that changed: text selection and expanded blocks survive polling.
 function renderMsgs() {
@@ -219,9 +249,14 @@ function renderCard(d) {
     + (d.options.some(o => o.custom) ? `<form class="qcustom"><input placeholder="${esc(t('ownAnswer'))}" aria-label="${esc(t('ownAnswerAria'))}" enterkeyhint="send">`
       + `<button class="btn">${esc(t('answer'))}</button></form>` : '');
 }
+$('msgs').addEventListener('click', e => {
+  const b = e.target.closest('.copy');
+  if (b) navigator.clipboard.writeText(b.nextElementSibling.textContent).then(() => banner(t('copied'), false, true), () => banner(t('copyFailed')));
+});
 $('card').addEventListener('click', e => {
   const b = e.target.closest('.opt');
   if (!b) return;
+  b.classList.add('picked'); // what was chosen stays visible while the answer is on its way
   b.closest('.qopts').querySelectorAll('button').forEach(x => { x.disabled = true; }); // a second tap won't send the answer twice
   sendKeys($('card')._d.options[b.dataset.i].keys).then(ok => { if (!ok) $('card')._key = ''; });
 });
@@ -239,7 +274,9 @@ $('card').addEventListener('submit', async e => {
 function renderAgent() {
   const a = agent, full = !msgs || mode === 'screen', blocked = a.status === 'blocked', card = blocked && !full ? a.dialog : null;
   $('title').textContent = a.title;
-  $('sub').innerHTML = `<i class="dot ${esc(a.status)}"></i>${esc(a.project)} · ${esc(t('st_' + a.status))}`;
+  $('sub').innerHTML = `<i class="dot ${esc(a.status)}"></i>${esc(a.project)} · ${esc(t('st_' + a.status))}${ICON.down}`;
+  $('chat').classList.remove('loading');
+  $('chat').classList.toggle('busy', a.status === 'working');
   $('mode').hidden = !msgs;
   $('mode').setAttribute('aria-pressed', mode === 'screen');
   $('more').hidden = full || !a.more;
@@ -261,29 +298,42 @@ function renderAgent() {
 }
 
 const feed = $('feed');
-const nearBottom = () => feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+const room = () => feed.scrollHeight - feed.clientHeight; // how far the feed can scroll
+const nearBottom = () => room() - feed.scrollTop < 80;
 const toBottom = () => { feed.scrollTop = feed.scrollHeight; };
+// The feed is at its end: it stays there when it gets shorter — the keyboard opens, the message field grows — like in a messenger.
+let pinned = true;
+new ResizeObserver(() => { if (pinned) toBottom(); }).observe(feed);
 function downBtn() {
   $('down').hidden = !cur || nearBottom();
   $('down').style.bottom = $('chat').querySelector('footer').offsetHeight + 12 + 'px';
 }
-feed.addEventListener('scroll', downBtn, { passive: true });
+feed.addEventListener('scroll', () => { pinned = nearBottom(); downBtn(); }, { passive: true });
 $('down').addEventListener('click', () => feed.scrollTo({ top: feed.scrollHeight, behavior: 'smooth' }));
 $('more').addEventListener('click', () => { limit += PAGE; mv = ''; keepBottom = feed.scrollHeight - feed.scrollTop; tick(true); });
 
 async function loadAgent(force) {
   const id = cur, d = await api(`agents/${encodeURIComponent(id)}?mv=${encodeURIComponent(mv)}&n=${limit}`);
   if (id !== cur) return; // another agent was opened while we waited for the response
+  const fresh = !agent || (reopened && 'messages' in d); // just opened — or came back and there's something new
   if ('messages' in d) msgs = d.messages;
   mv = d.mv;
   agent = d;
   const recent = (msgs || []).slice(-12);
   pending = pending.filter(p => Date.now() - p.at < 600000 && !recent.some(m => m.role === 'user' && m.text.trim() === p.text));
   markSeen(id, d.seq);
-  const stick = force || nearBottom();
+  // go to the end after opening or sending; when just watching — only if already there and something was added.
+  // Came back and nothing changed — stay where the reading stopped.
+  const jump = fresh || (force && !reopened), near = nearBottom(), was = room();
+  reopened = false;
   renderAgent();
+  const tail = $('msgs').lastElementChild;
   if (keepBottom != null) { feed.scrollTop = feed.scrollHeight - keepBottom; keepBottom = null; } // "load earlier": the screen doesn't jump
-  else if (stick) toBottom();
+  // a finished agent opens at the start of its answer when the answer doesn't fit the screen: read it from the top
+  else if (fresh && ['done', 'idle'].includes(d.status) && tail?.classList.contains('assistant') && tail.offsetHeight > feed.clientHeight - 24)
+    feed.scrollTop = tail.offsetTop - feed.offsetTop - 12;
+  else if (jump || (near && room() !== was)) toBottom();
+  pinned = nearBottom(); // right away, not from the scroll event: the feed may be resized before the event arrives
   downBtn();
 }
 
@@ -292,8 +342,9 @@ async function tick(force) {
   if (busy) { again = again || !!force; return; }
   busy = true;
   try {
-    if (!cur || wide.matches) renderList(await api('agents'));
     if (cur) await loadAgent(force);
+    // in a chat on the phone the list is needed only for the count on the back button: refresh it every fourth time
+    if (!cur || wide.matches || ticks++ % 4 === 0) renderList(await api('agents'));
     if (lost) { lost = false; banner(''); macLine(); }
   } catch (e) {
     if (e.code === 'agent_not_found') back();
@@ -315,9 +366,11 @@ function route() {
   routed = true;
   view = next;
   cur = id;
+  reopened = !!id && id === shown;
   if (id && id !== shown) {
     shown = id; agent = msgs = null; mv = ''; limit = PAGE; pending = []; mode = 'chat';
     atts.input = []; // attachments don't carry over to another agent
+    input.value = drafts[id] || '';
     renderThumbs('input');
     $('msgs').innerHTML = $('screen').innerHTML = $('screen')._html = $('sub').innerHTML = '';
     renderCard(null);
@@ -350,6 +403,7 @@ function show() {
   app.classList.toggle('settings', view === 'settings');
   app.classList.toggle('new', view === 'new');
   $('chat').classList.toggle('none', !cur);
+  $('chat').classList.toggle('loading', !!cur && !agent);
   $('list').inert = !wide.matches && view !== 'list';
   $('chat').inert = !cur;
   $('settings').inert = view !== 'settings';
@@ -358,15 +412,15 @@ function show() {
 wide.addEventListener('change', show);
 
 // Swipe from the left edge goes back, like in iOS. Safari already has this gesture, so only in the installed app.
-if (STANDALONE) {
-  const app = $('app'), chat = $('chat'), list = $('list');
+if (STANDALONE) for (const [el, cls] of [[$('chat'), 'open'], [$('settings'), 'settings']]) {
+  const app = $('app'), list = $('list');
   let x0 = null, y0 = 0, t0 = 0, dx = 0, dragging = false;
-  chat.addEventListener('touchstart', e => {
+  el.addEventListener('touchstart', e => {
     const tc = e.touches[0];
-    if (!cur || wide.matches || e.touches.length > 1 || tc.clientX > 28) return;
+    if (!app.classList.contains(cls) || wide.matches || e.touches.length > 1 || tc.clientX > 28) return;
     x0 = tc.clientX; y0 = tc.clientY; t0 = e.timeStamp; dx = 0; dragging = false;
   }, { passive: true });
-  chat.addEventListener('touchmove', e => {
+  el.addEventListener('touchmove', e => {
     if (x0 === null) return;
     const tc = e.touches[0];
     if (!dragging) { // the first move decides: swipe back or scroll
@@ -375,21 +429,21 @@ if (STANDALONE) {
       app.classList.add('drag');
     }
     dx = Math.max(0, tc.clientX - x0);
-    chat.style.transform = `translateX(${dx}px)`;
-    list.style.transform = `translateX(${-28 * (1 - Math.min(dx / chat.offsetWidth, 1))}%)`;
+    el.style.transform = `translateX(${dx}px)`;
+    list.style.transform = `translateX(${-28 * (1 - Math.min(dx / el.offsetWidth, 1))}%)`;
   }, { passive: true });
   const end = e => {
     if (x0 === null) return;
     // go back if dragged a third of the screen or flicked fast (but not from an accidental edge touch)
-    const go = dragging && e.type === 'touchend' && (dx > chat.offsetWidth / 3 || (dx > 60 && dx / (e.timeStamp - t0) > 0.5));
+    const go = dragging && e.type === 'touchend' && (dx > el.offsetWidth / 3 || (dx > 60 && dx / (e.timeStamp - t0) > 0.5));
     x0 = null;
-    if (go) app.classList.remove('open');
+    if (go) app.classList.remove(cls);
     app.classList.remove('drag');
-    chat.style.transform = list.style.transform = '';
+    el.style.transform = list.style.transform = '';
     if (go) back();
   };
-  chat.addEventListener('touchend', end);
-  chat.addEventListener('touchcancel', end);
+  el.addEventListener('touchend', end);
+  el.addEventListener('touchcancel', end);
 }
 
 // ---------- first launch on the phone: certificate ----------
@@ -452,7 +506,7 @@ function grow() {
   const photos = atts.input; // too early to send while a photo is still uploading
   $('send').disabled = photos.some(a => !a.path) || (!input.value.trim() && !photos.length);
 }
-input.addEventListener('input', grow);
+input.addEventListener('input', () => { grow(); draft(input.value); });
 input.addEventListener('keydown', e => { // on the mac Enter sends, on the phone it inserts a newline
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch.matches) { e.preventDefault(); $('composer').requestSubmit(); }
 });
@@ -478,9 +532,10 @@ $('composer').addEventListener('submit', async e => {
   const text = withPhotos(input.value.trim(), 'input');
   if (!text) return;
   input.value = '';
+  draft('');
   grow();
   input.focus(); // the keyboard stays open, like in a messenger
-  if (!await sendText(text) && !input.value) { input.value = text; grow(); }
+  if (!await sendText(text) && !input.value) { input.value = text; draft(text); grow(); }
 });
 
 const renderQuick = () => { $('quick').innerHTML = quick().map(q => `<button class="chip" data-q="${esc(q)}">${esc(q)}</button>`).join(''); };
@@ -543,6 +598,7 @@ const withPhotos = (text, into) => {
   renderThumbs(into);
   return [text || (paths.length ? t('lookAtPhoto') : ''), ...paths].filter(Boolean).join('\n');
 };
+for (const d of document.querySelectorAll('dialog')) d.addEventListener('click', e => { if (e.target === d) d.close(); }); // a tap outside the sheet closes it
 let attachInto = 'input';
 document.querySelectorAll('[data-attach]').forEach(b => b.addEventListener('click', () => { attachInto = b.dataset.attach; $('attachMenu').showModal(); }));
 $('pickPhoto').addEventListener('click', () => { $('attachMenu').close(); $('filePick').click(); }); // photo library with the screenshots album, camera, files
@@ -661,7 +717,7 @@ $('settings').addEventListener('click', async e => {
     else if (b.closest('#sAccent')) { ui.accent = b.dataset.v; saveUi(); renderUiSettings(); }
     else if (b.id === 'sCompact') { ui.compact = !ui.compact; saveUi(); renderUiSettings(); }
     else if (b.id === 'sPush') await togglePush();
-    else if (b.id === 'sLock') { await (me.lock ? api('lock/disable', {}) : enableLock()); banner(me.lock ? t('faceIdOff') : t('faceIdOn')); await openSettings(); }
+    else if (b.id === 'sLock') { await (me.lock ? api('lock/disable', {}) : enableLock()); banner(me.lock ? t('faceIdOff') : t('faceIdOn'), false, true); await openSettings(); }
     else if (b.dataset.dev && confirm(t('removeConfirm'))) {
       await api('devices/remove', { id: b.dataset.dev });
       await openSettings();
@@ -802,7 +858,7 @@ async function initPush() {
   await paintPush();
 }
 async function paintPush() {
-  if (!reg?.pushManager) return;
+  if (IS_MAC || !reg?.pushManager) return;
   subscribed = !!await reg.pushManager.getSubscription();
   sw($('sPush'), subscribed);
   $('pushCard').hidden = subscribed || unpaired || Notification.permission === 'denied';
@@ -815,7 +871,7 @@ async function togglePush() {
     if (subscribed && sub) {
       await api('push/unsubscribe', { endpoint: sub.endpoint });
       await sub.unsubscribe();
-      banner(t('pushOff'));
+      banner(t('pushOff'), false, true);
     } else {
       if (await perm !== 'granted') throw new Error(t('pushBlocked'));
       const { key } = await api('push/key');
@@ -831,7 +887,7 @@ applyLang();
 applyUi();
 renderQuick();
 addEventListener('hashchange', route);
-document.addEventListener('visibilitychange', () => tick());
+document.addEventListener('visibilitychange', () => { reopened = !!cur; tick(); });
 setInterval(tick, POLL_MS);
 route();
 initPush().catch(() => {});

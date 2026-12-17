@@ -39,7 +39,7 @@ const I18N = {
     // chat
     pickAgent: 'Выбери агента слева', actions: 'Действия с агентом', screen: 'Экран терминала', loadEarlier: 'Загрузить раньше', toBottom: 'Вниз, к новым сообщениям',
     stop: 'Остановить', working: 'Работает', workingFor: s => `Работает · ${s}`, more: n => `ещё ${n}`, photo: 'Фото', photoN: n => `Фото ${n}`,
-    interrupted: 'Прервано', attach: 'Прикрепить фото или скриншот', message: 'Сообщение агенту', writeInstead: 'Написать вместо ответа', send: 'Отправить',
+    copy: 'Скопировать код', copied: 'Скопировано', copyFailed: 'Не получилось скопировать', interrupted: 'Прервано', attach: 'Прикрепить фото или скриншот', message: 'Сообщение агенту', writeInstead: 'Написать вместо ответа', send: 'Отправить',
     recommended: 'Советую', waitingAnswer: 'Агент ждёт ответа', question: (n, of) => `Вопрос ${n} из ${of}`,
     ownAnswer: 'Свой вариант…', ownAnswerAria: 'Свой вариант ответа', answer: 'Ответить',
     notSent: 'Не отправлено: нет связи с маком', photoFailed: 'Фото не отправилось: нет связи с маком', removePhoto: 'Убрать фото',
@@ -106,7 +106,7 @@ const I18N = {
     now: 'now', min: n => `${n} min`, hours: n => `${n} h`, yesterday: 'yesterday', days: n => `${n} d`,
     pickAgent: 'Pick an agent on the left', actions: 'Agent actions', screen: 'Terminal screen', loadEarlier: 'Load earlier', toBottom: 'Down to new messages',
     stop: 'Stop', working: 'Working', workingFor: s => `Working · ${s}`, more: n => `+${n} more`, photo: 'Photo', photoN: n => `Photo ${n}`,
-    interrupted: 'Interrupted', attach: 'Attach a photo or screenshot', message: 'Message the agent', writeInstead: 'Write instead of answering', send: 'Send',
+    copy: 'Copy the code', copied: 'Copied', copyFailed: 'Couldn’t copy', interrupted: 'Interrupted', attach: 'Attach a photo or screenshot', message: 'Message the agent', writeInstead: 'Write instead of answering', send: 'Send',
     recommended: 'Recommended', waitingAnswer: 'The agent is waiting for an answer', question: (n, of) => `Question ${n} of ${of}`,
     ownAnswer: 'Your own answer…', ownAnswerAria: 'Your own answer', answer: 'Answer',
     notSent: 'Not sent: can’t reach the Mac', photoFailed: 'The photo wasn’t sent: can’t reach the Mac', removePhoto: 'Remove photo',

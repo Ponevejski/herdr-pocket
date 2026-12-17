@@ -16,7 +16,7 @@
 :root {
   color-scheme: light;
   --bg: #f2f2f7; --card: #fff; --card2: #e5e5ea; --bar: rgba(249,249,249,.94); --text: #1c1c1e; --muted: #6c6c70;
-  --line: rgba(60,60,67,.2); --bubble: #e5e5ea; --code: #f3f3f6; --track: #e5e5ea; --off: #e9e9ea; --seg-on: #fff;
+  --line: rgba(60,60,67,.2); --bubble: #e5e5ea; --code: #e5e5ea; --track: #e5e5ea; --off: #e9e9ea; --seg-on: #fff;
   --blocked: #9a5c00; --blocked-ring: #d98200; --done: #157a40; --done-ring: #1f9d55; --working: #2463d6; --idle: #c7c7cc;
   --danger: #d70015; --danger-bg: rgba(215,0,21,.1); --add: #157a40; --add-bg: rgba(31,157,85,.12); --del: #b3261e; --del-bg: rgba(215,0,21,.1);
   --av-s: 80%; --av-l: 91%; --avf-s: 55%; --avf-l: 32%;
@@ -72,8 +72,12 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 #banner {
   position: fixed; z-index: 9; left: 50%; top: calc(env(safe-area-inset-top) + 8px); transform: translateX(-50%);
   max-width: 88%; padding: 8px 16px; border-radius: 20px; background: #c0392b; color: #fff; font-size: .82rem; text-align: center;
-  box-shadow: 0 4px 18px rgba(0,0,0,.25);
+  box-shadow: 0 4px 18px rgba(0,0,0,.25); animation: drop .3s var(--ease);
 }
+#banner.ok { background: rgba(58,58,60,.96); }
+@keyframes drop { from { opacity: 0; transform: translate(-50%, -14px); } }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+@keyframes fade { from { opacity: 0; } }
 
 /* ---------- iOS-style transitions: a screen slides in from the right, the list slides left; new agent — from the bottom ---------- */
 #list { transition: transform .38s var(--ease); }
@@ -81,9 +85,9 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
   transition: transform .38s var(--ease), visibility 0s .38s; }
 #settings { z-index: 2; }
 #new { z-index: 3; transform: translateY(100%); visibility: hidden; transition: transform .4s var(--ease), visibility 0s .4s; }
-#app.open #chat, #app.drag #chat, #app.settings #settings, #app.new #new { visibility: visible; transform: none; transition: transform .38s var(--ease); }
+#app.open #chat, #app.settings #settings, #app.new #new { visibility: visible; transform: none; transition: transform .38s var(--ease); }
 #app.open #list, #app.settings #list { transform: translateX(-28%); }
-#app.drag #list, #app.drag #chat { transition: none; }
+#app.drag #list, #app.drag #chat, #app.drag #settings { transition: none; }
 #setup, #pair, #lock { z-index: 5; }
 
 /* ---------- first launch, pairing, lock ---------- */
@@ -157,9 +161,15 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .t2 { font-size: .88rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .blocked .t2 { color: var(--blocked); }
 .done .t2 { color: var(--done); }
+/* an agent that waits for you: two lines of its question or answer, and a mark on the icon — not by color alone */
+#app:not(.compact) .row:is(.blocked, .done) .t2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
+.row:is(.blocked, .done) .av::after { content: "?"; position: absolute; right: -2px; bottom: -2px; width: 20px; height: 20px; border-radius: 50%;
+  display: grid; place-items: center; background: var(--blocked-ring); color: #1c1c1e; font-size: .7rem; font-weight: 700; box-shadow: 0 0 0 2.5px var(--card); }
+.row.done .av::after { content: "✓"; background: var(--done-ring); color: #fff; }
 .compact .row { padding: 8px 14px; gap: 10px; }
 .compact .av { width: 38px; height: 38px; }
 .compact .av b { inset: 4px; font-size: .64rem; }
+.compact .row .av::after { right: -3px; bottom: -3px; width: 16px; height: 16px; font-size: .56rem; }
 .compact .row + .row::before { left: 62px; }
 .card { margin: 14px 0 0; padding: 16px; border-radius: 16px; background: var(--card); }
 .card b { display: block; font-size: .94rem; }
@@ -178,9 +188,12 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .nav > .side { flex: 0 0 104px; display: flex; align-items: center; }
 .nav > .side:last-child { justify-content: flex-end; }
 .navback { display: flex; align-items: center; height: 44px; padding: 0 4px; border: 0; background: none; color: var(--accent); font-size: 1rem; }
+#backN { min-width: 22px; height: 22px; padding: 0 7px; border-radius: 11px; display: grid; place-items: center;
+  background: var(--accent); color: var(--on-accent); font-size: .76rem; font-weight: 600; }
 .navtitle { flex: 1; min-width: 0; padding: 2px 0; border: 0; background: none; text-align: center; }
 .navtitle b { display: block; font-size: 1rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .navtitle small { display: flex; align-items: center; justify-content: center; gap: 5px; color: var(--muted); font-size: .72rem; white-space: nowrap; overflow: hidden; }
+.navtitle small svg { margin-left: -2px; opacity: .7; }
 .icon { width: 44px; height: 44px; border: 0; padding: 0; background: none; color: var(--accent); display: grid; place-items: center; }
 .icon[aria-pressed=true] { background: var(--card2); border-radius: 12px; }
 .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--idle); }
@@ -192,8 +205,14 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 /* ---------- chat ---------- */
 #feed { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 12px 16px 8px; }
 #chat.none #feed::before { content: attr(data-empty); display: block; margin-top: 30vh; color: var(--muted); text-align: center; }
+/* the spinner shows only if the answer takes a while: no flicker on a fast network */
+#chat.loading #feed::before { content: ""; display: block; width: 22px; height: 22px; margin: 30vh auto 0; border: 2.5px solid var(--line);
+  border-top-color: var(--muted); border-radius: 50%; animation: spin 1s linear infinite, fade .3s .35s backwards; }
 #more { display: block; margin: 0 auto 8px; }
 .m { margin: 0 0 14px; overflow-wrap: anywhere; font-size: .94rem; line-height: 1.45; }
+.m:not(.user), #card { animation: rise .28s var(--ease); } /* your own message is there at once, without animation */
+.m.time { margin: 18px 0 10px; color: var(--muted); font-size: .72rem; text-align: center; -webkit-user-select: none; user-select: none; }
+.m.time::first-letter { text-transform: uppercase; }
 .m.user {
   width: fit-content; max-width: 84%; margin-left: auto; padding: 9px 14px;
   border-radius: 20px 20px 6px 20px; background: var(--bubble); white-space: pre-wrap;
@@ -208,8 +227,13 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .m a { color: var(--accent); }
 .m hr { border: 0; border-top: .5px solid var(--line); margin: 1em 0; }
 .m code { font: .86em var(--mono); background: var(--code); padding: .12em .36em; border-radius: 5px; }
-.m pre { margin: .6em 0; padding: 10px 12px; border-radius: 10px; background: var(--code); overflow-x: auto; font-size: .76rem; line-height: 1.45; }
-.m pre code { padding: 0; background: none; font-size: 1em; overflow-wrap: normal; }
+.m pre { position: relative; margin: .6em 0; border-radius: 10px; background: var(--code); font-size: .76rem; line-height: 1.45; }
+.m pre code { display: block; padding: 10px 12px; overflow-x: auto; background: none; font-size: 1em; overflow-wrap: normal; }
+/* the copy button is a strip along the right edge: long lines fade out under it instead of running into the icon */
+.copy { position: absolute; top: 0; right: 0; bottom: 0; width: 38px; border: 0; border-radius: 0 10px 10px 0; padding: 9px 0 0; display: grid; justify-items: center; align-content: start;
+  background: var(--code); color: var(--muted); -webkit-user-select: none; user-select: none; }
+.copy::before { content: ""; position: absolute; right: 100%; top: 0; bottom: 0; width: 16px; background: linear-gradient(to right, transparent, var(--code)); }
+.copy:active { color: var(--text); }
 .m blockquote { margin: .5em 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
 .li { display: flex; gap: .5em; margin: .2em 0; }
 .li > span { flex: none; min-width: 1em; color: var(--muted); }
@@ -227,6 +251,10 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .m details[open] .chev { transform: rotate(90deg); }
 .m .items { padding: 0 12px 10px 36px; font: .72rem/1.6 var(--mono); }
 .m .items div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* the agent is working: its latest tool call spins instead of the wrench */
+#chat.busy #msgs > .tool:last-child summary > svg:first-child { display: none; }
+#chat.busy #msgs > .tool:last-child summary::before { content: ""; flex: none; width: 12px; height: 12px; margin: 0 2px; border: 2px solid var(--line);
+  border-top-color: var(--working); border-radius: 50%; animation: spin 1s linear infinite; }
 .add { color: var(--add); }
 .del { color: var(--del); }
 .diff { padding-bottom: 8px; font: .7rem/1.65 var(--mono); white-space: pre; overflow-x: auto; -webkit-user-select: text; user-select: text; }
@@ -248,6 +276,8 @@ section { position: absolute; inset: 0; display: flex; flex-direction: column; b
 .opt.primary { align-items: center; background: var(--accent); color: var(--on-accent); }
 .opt.primary small { color: inherit; opacity: .75; }
 .opt.no { align-items: center; background: var(--danger-bg); color: var(--danger); }
+.opt:disabled:not(.picked) { opacity: .4; }
+.opt.picked { box-shadow: 0 0 0 2px var(--accent); }
 .rec { padding: 0 7px; border-radius: 9px; background: color-mix(in srgb, var(--blocked-ring) 22%, transparent); color: var(--blocked); font-size: .7rem; font-weight: 500; }
 .qcustom { display: flex; gap: 8px; margin-top: 10px; }
 .qcustom input { flex: 1; min-width: 0; height: 46px; padding: 0 14px; border: .5px solid var(--line); border-radius: 14px; background: var(--bg); outline: none; }
@@ -341,6 +371,9 @@ details[open] > summary .chev { transform: rotate(90deg); }
 
 dialog { width: min(100% - 16px, 440px); margin: auto auto calc(env(safe-area-inset-bottom) + 8px); padding: 0; border: 0; background: none; color: inherit; }
 dialog::backdrop { background: rgba(0,0,0,.4); }
+dialog[open] { animation: sheet .32s var(--ease); }
+dialog[open]::backdrop { animation: fade .25s; }
+@keyframes sheet { from { transform: translateY(100%); } }
 dialog form { display: flex; flex-direction: column; gap: 8px; }
 dialog .group { border-radius: 16px; }
 dialog .cell { min-height: 54px; justify-content: center; text-align: center; }
@@ -358,7 +391,7 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
   #back { visibility: hidden; }
 }
 #chat.none .nav > *, #chat.none footer { visibility: hidden; }
-@media (prefers-reduced-motion: reduce) { #list, #chat, #settings, #new { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { #list, #chat, #settings, #new { transition: none !important; } .m, #card, #banner, dialog[open] { animation: none !important; } }
 </style>
 </head>
 <body>
@@ -440,7 +473,7 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
 
   <section id="chat" class="none">
     <header class="nav">
-      <div class="side"><button class="navback" id="back"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><span data-t="agents"></span></button></div>
+      <div class="side"><button class="navback" id="back"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><span id="backLabel" data-t="agents"></span><b id="backN" hidden></b></button></div>
       <button class="navtitle" id="head" data-t-aria="actions"><b id="title"></b><small id="sub"></small></button>
       <div class="side"><button class="icon" id="mode" hidden data-t-aria="screen" aria-pressed="false"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l6-6-6-6M12 19h8"/></svg></button></div>
     </header>
@@ -583,9 +616,9 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
   </form>
 </dialog>
 <!-- the version in the URL: the page always loads its own scripts, not ones stuck in a cache -->
-<script src="/err.js?v=6"></script>
-<script src="/i18n.js?v=6"></script>
-<script src="/render.js?v=6"></script>
-<script src="/app.js?v=6"></script>
+<script src="/err.js?v=7"></script>
+<script src="/i18n.js?v=7"></script>
+<script src="/render.js?v=7"></script>
+<script src="/app.js?v=7"></script>
 </body>
 </html>

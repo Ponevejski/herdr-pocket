@@ -87,10 +87,13 @@ sleeps as usual.
 
 - **List.** "Waiting for you" at the top — agents that asked something or finished — then agents grouped by project.
   The ring around the icon is the status; under the name — what the agent is doing right now or how it finished;
-  on the right — how long it has been working. Filters: all, waiting, working. The line under the title shows whether
+  on the right — how long it has been working. Agents that wait for you show two lines of their question or answer
+  and a mark on the icon: `?` — asked, `✓` — finished. Filters: all, waiting, working. The line under the title shows whether
   the Mac is online and its battery. The number on the app icon is how many agents are waiting for you.
 - **Chat.** Agent messages, your messages, collapsed tool calls (tap "+12 more" to expand) and file edits as diffs
   (tap "app.js +3 −1"). "Load earlier" goes deeper into history; the ↓ button jumps to new messages.
+  A finished agent opens at the start of its answer when the answer is longer than the screen. The time appears above
+  a message after a pause; code blocks have a copy button. Text you typed but didn't send is kept for each agent.
   The chat comes from Claude Code's transcript files, so only Claude agents have it; others open the terminal screen.
 - **The agent asks a question or wants permission.** A card with the options as buttons appears — a tap answers
   right away, like pressing the number in the terminal. "Your own answer…" sends free text. Typing into the regular
@@ -106,7 +109,8 @@ sleeps as usual.
   "plan first". The agent starts in a new herdr tab in that project's workspace.
 - **Screen.** The button in the top right shows the agent's terminal as is, in color, with keys `1 2 3 ⏎ esc ↑ ↓ …`.
 - **Stop** is the same as Esc in the terminal.
-- **Back** — the button or a swipe from the left edge. On iPad the list and the chat sit side by side.
+- **Back** — the button or a swipe from the left edge, in a chat and in settings. In a chat the button shows how
+  many other agents are waiting for you. On iPad the list and the chat sit side by side.
 - **Away from home.** With the tunnel it works the same as at home. Without it the app says the Mac isn't
   responding; notifications arrive anywhere.
 
