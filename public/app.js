@@ -59,18 +59,55 @@ let reopened = false; // back in a chat that's already loaded — by navigation 
 let ticks = 0;
 let settings = null, devices = null, me = null;
 
-async function api(path, body, { raw, timeout = 15000, signal } = {}) {
+// ---------- end-to-end encryption ----------
+// The tunnel (Cloudflare) ends TLS on its side and could read everything. So the phone agrees a key with the mac at pairing and
+// seals every request with it (AES-GCM); the answer comes back sealed for that very request. Without the key nothing is asked at all.
+// The mac's own page talks to localhost directly and needs none of this.
+const E2E = !IS_MAC && !SETUP, GCM = 'AES-GCM';
+const b64e = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64d = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const nonce = () => crypto.getRandomValues(new Uint8Array(12));
+const aesKey = raw => crypto.subtle.importKey('raw', raw, GCM, false, ['encrypt', 'decrypt']);
+let key = E2E && local('k') ? aesKey(b64d(local('k'))).catch(() => null) : null;
+let skew = 0; // the mac refuses a request with a stale time; if the phone's clock is off, the mac says by how much
+unpaired = E2E && !key;
+
+async function api(path, body, { raw, blob, timeout = 15000, signal, retry } = {}) {
   const post = body !== undefined, limit = AbortSignal.timeout(timeout);
-  const r = await fetch('/api/' + path, {
+  const type = post ? (raw ? body.type || 'image/jpeg' : 'application/json') : undefined, data = post ? (raw ? body : JSON.stringify(body)) : '';
+  const opts = {
     signal: signal && AbortSignal.any ? AbortSignal.any([signal, limit]) : limit, // AbortSignal.any — iOS 17.4+; before that only the time limit
-    // the server answers (errors, notes in the list) in our language
-    headers: { 'X-Lang': lang(), ...(post && { 'Content-Type': raw ? body.type || 'image/jpeg' : 'application/json' }) },
-    ...(post && { method: 'POST', body: raw ? body : JSON.stringify(body) }),
-  });
-  const j = await r.json().catch(() => ({}));
-  if (r.ok) return j;
+    headers: { 'X-Lang': lang() }, // the server answers (errors, notes in the list) in our language
+  };
+  let status = 401, j = { code: 'unpaired' };
+  if (!E2E || path === 'pair') {
+    const r = await fetch('/api/' + path, { ...opts, ...(post && { method: 'POST', body: data, headers: { ...opts.headers, 'Content-Type': type } }) });
+    status = r.status;
+    j = blob && r.ok ? await r.blob() : await r.json().catch(() => ({}));
+  } else if (await key) {
+    const k = await key, iv = nonce();
+    // inside: what is asked, when (a copy of an old request is refused), and the body after a line break
+    const head = JSON.stringify({ t: Date.now() + skew, m: post ? 'POST' : 'GET', p: path, type, z: 'DecompressionStream' in window });
+    const sealed = await crypto.subtle.encrypt({ name: GCM, iv }, k, await new Blob([head, '\n', data]).arrayBuffer());
+    const r = await fetch('/api/e', { ...opts, method: 'POST', body: new Blob([iv, sealed], { type: 'application/octet-stream' }) });
+    const buf = new Uint8Array(await r.arrayBuffer());
+    // an answer opens only with our key and only as the answer to this request; anything else isn't from the mac
+    const plain = r.ok && await crypto.subtle.decrypt({ name: GCM, iv: buf.subarray(0, 12), additionalData: iv }, k, buf.subarray(12)).catch(() => null);
+    if (plain) {
+      const all = new Uint8Array(plain), cut = all.indexOf(10), h = JSON.parse(new TextDecoder().decode(all.subarray(0, cut)));
+      let rest = new Blob([all.subarray(cut + 1)], { type: h.type });
+      if (h.gz) rest = await new Response(rest.stream().pipeThrough(new DecompressionStream('gzip'))).blob();
+      status = h.s;
+      j = blob && status < 400 ? rest : JSON.parse(await rest.text());
+      if (j.code === 'clock' && !retry) { skew = j.now - Date.now(); return api(path, body, { raw, blob, timeout, signal, retry: true }); }
+    } else {
+      status = r.ok ? 502 : r.status;
+      try { j = JSON.parse(new TextDecoder().decode(buf)); } catch { j = {}; }
+    }
+  }
+  if (status < 400) return j;
   // every server response has a code; without one there's no connection (or Cloudflare couldn't reach the mac)
-  const e = Object.assign(new Error(j.error || t('error', r.status)), { code: j.code || 'http' });
+  const e = Object.assign(new Error(j.error || t('error', status)), { code: j.code || 'http' });
   if (e.code === 'locked' && !locked) { locked = true; show(); }
   if (e.code === 'unpaired' && !unpaired) { unpaired = true; show(); }
   throw e;
@@ -273,7 +310,17 @@ function blockHtml(g) {
     + g.lines.map(([k, s]) => `<div class="dl ${{ '+': 'a', '-': 'd', '…': 'g' }[k] || ''}">${k === '…' ? '⋯' : esc(`${k} ${s}`)}</div>`).join('')
     + '</div></details>';
   // your own photos show as images, like in a messenger
-  return esc(g.text).replace(/\[(?:Фото|Photo): [^\]\n]*\/uploads\/([\w-]+\.(?:jpg|png|heic|webp))\]/g, `<img class="uimg" src="/api/uploads/$1" alt="${esc(t('photo'))}">`);
+  return esc(g.text).replace(/\[(?:Фото|Photo): [^\]\n]*\/uploads\/([\w-]+\.(?:jpg|png|heic|webp))\]/g, `<img class="uimg" data-up="$1" alt="${esc(t('photo'))}">`);
+}
+// Photos come sealed like everything else, so an <img> can't fetch them by address: they're loaded through api() and shown from memory.
+// ponytail: a photo that failed to load (or is gone from the mac) stays blank until the app is reopened — no retries on every poll.
+const pics = new Map(); // name -> its address in memory
+function loadPics() {
+  for (const img of $('msgs').querySelectorAll('img[data-up]:not([src])')) {
+    const name = img.dataset.up;
+    if (!pics.has(name)) pics.set(name, api('uploads/' + name, undefined, { blob: true }).then(b => URL.createObjectURL(b)));
+    pics.get(name).then(u => { img.src = u; }, () => {});
+  }
 }
 // The time goes above a message after a pause of ten minutes or on a new day, like in a messenger.
 function stamp(at) {
@@ -302,6 +349,7 @@ function renderMsgs() {
     el.className = g.cls;
     return el;
   }));
+  loadPics();
 }
 
 // An agent's question or permission request is shown as a card with buttons. The server scraped the options from the terminal screen.
@@ -565,16 +613,30 @@ if (SETUP) {
 // ---------- device pairing ----------
 $('inBrowser').addEventListener('click', () => { inBrowser = true; show(); });
 $('code').addEventListener('input', e => { if (/^\d{3} ?\d{3}$/.test(e.target.value)) $('pairForm').requestSubmit(); });
+// The phone and the mac each make half of a key (ECDH); only the two of them can put the halves together. The code from the mac's
+// screen goes sealed with that key, so what passes through the tunnel is of no use to anyone watching it.
+async function pairUp(code) {
+  const EC = { name: 'ECDH', namedCurve: 'P-256' }, { pub } = await api('pair');
+  const mine = await crypto.subtle.generateKey(EC, false, ['deriveBits']);
+  const theirs = await crypto.subtle.importKey('raw', b64d(pub), EC, false, []);
+  const raw = await crypto.subtle.digest('SHA-256', await crypto.subtle.deriveBits({ name: 'ECDH', public: theirs }, mine.privateKey, 256));
+  const k = await aesKey(raw), iv = nonce();
+  const box = await new Blob([iv, await crypto.subtle.encrypt({ name: GCM, iv }, k, new TextEncoder().encode(JSON.stringify({ code, name: DEVICE })))]).arrayBuffer();
+  await api('pair', { pub: b64e(await crypto.subtle.exportKey('raw', mine.publicKey)), box: b64e(box) });
+  keep('k', b64e(raw));
+  key = k;
+}
 $('pairForm').addEventListener('submit', async e => {
   e.preventDefault();
   try {
-    await api('pair', { code: $('code').value, name: DEVICE });
+    await pairUp($('code').value);
     unpaired = false;
     $('code').value = '';
     $('code').blur();
     show();
     tick(true);
     paintPush();
+    syncPush(); // the mac knows this phone anew: its notifications go to the new pairing
   } catch (err) {
     banner(err.code !== 'http' ? err.message : t('noConnection'));
     $('code').select();
@@ -588,10 +650,13 @@ function qrSvg(rows) {
   rows.forEach((r, y) => { for (let x = 0; x < n; x++) if (r[x] === '1') d += `M${x} ${y}h1v1h-1z`; });
   return `<svg viewBox="-3 -3 ${n + 6} ${n + 6}" shape-rendering="crispEdges"><rect x="-3" y="-3" width="${n + 6}" height="${n + 6}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
 }
-async function loadSetup(renew) {
+async function loadSetup() {
   try {
-    const s = await api('setup' + (renew ? '?renew' : ''));
-    $('macCode').textContent = s.code ? `${s.code.slice(0, 3)} ${s.code.slice(3)}` : t('codeClosed');
+    const s = await api('setup');
+    // pairing is closed until asked for here, on the mac: then a code for 10 minutes
+    $('macCode').textContent = s.code ? `${s.code.slice(0, 3)} ${s.code.slice(3)}` : '';
+    $('codeLine').hidden = !s.code;
+    $('pairOpen').hidden = !!s.code;
     $('macUrl').textContent = s.url;
     $('sameWifi').hidden = s.url.startsWith('https:'); // via the tunnel the phone can connect from anywhere
     if (s.qr && $('qr')._url !== s.url) { $('qr').innerHTML = qrSvg(s.qr); $('qr')._url = s.url; }
@@ -599,7 +664,8 @@ async function loadSetup(renew) {
     $('connect').hidden = false;
   } catch {}
 }
-if (IS_MAC) { loadSetup(true); setInterval(loadSetup, 10000); }
+$('pairOpen').addEventListener('click', () => api('setup', {}).then(loadSetup, fail));
+if (IS_MAC) { loadSetup(); setInterval(loadSetup, 10000); }
 
 // ---------- input ----------
 const input = $('input');
@@ -859,8 +925,6 @@ $('quickEdit').addEventListener('change', () => {
 $('sLockMin').addEventListener('change', () => api('lock/timeout', { min: +$('sLockMin').value }).catch(fail));
 
 // ---------- Face ID: this device's passkey ----------
-const b64e = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const b64d = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 // Safari opens Face ID only directly from a tap, so the one-time challenge is fetched from the server in advance.
 let pre = null;
 async function prefetch() {
@@ -973,9 +1037,12 @@ async function initPush() {
   if (IS_MAC) { $('pushCell').hidden = true; return; } // notifications are for the phone
   if (!('PushManager' in window)) { $('homeCard').hidden = STANDALONE; $('pushCell').hidden = true; return; } // iOS allows push only for an app added to the Home Screen
   await paintPush();
-  // Tell the Mac this phone is still subscribed: if the Mac lost the subscription, notifications would stop while the switch says "on".
-  // If the push service no longer accepts it, the switch goes off — honestly.
-  const sub = await reg.pushManager.getSubscription();
+  syncPush();
+}
+// Tell the Mac this phone is still subscribed: if the Mac lost the subscription, notifications would stop while the switch says "on".
+// If the push service no longer accepts it, the switch goes off — honestly.
+async function syncPush() {
+  const sub = await reg?.pushManager?.getSubscription();
   if (sub) api('push/subscribe', sub.toJSON()).catch(e => e.code === 'push_failed' && sub.unsubscribe().then(paintPush));
 }
 // A notification about an agent that's open here or no longer waits (answered on the Mac) is stale: off the lock screen it goes.

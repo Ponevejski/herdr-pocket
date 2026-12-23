@@ -7,6 +7,7 @@
 //   node server.js tunnel herdr.example.com | off — access from anywhere via Cloudflare Tunnel (or turn it off)
 // The phone connects over home Wi-Fi: http://<mac>.local:8737 is the setup page,
 // https://<mac>.local:8738 is the app itself. With the tunnel — from anywhere at https://<address>.
+// Whichever way it comes, a paired phone seals every request with its own key: the tunnel only carries it.
 // The mac opens everything at http://localhost:8737.
 const http = require('http'), https = require('https'), fs = require('fs'), path = require('path'), os = require('os');
 const zlib = require('zlib'), crypto = require('crypto');
@@ -32,8 +33,10 @@ const KEYS = new Set(['esc', 'enter', 'up', 'down', 'left', 'right', 'tab', 'shi
 fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
 const state = fs.existsSync(STATE_FILE) ? JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) : {};
 state.subs ||= [];
-// device: hash of its token, name, when paired and last seen, Face ID key. Used to be just a list of hashes.
-state.devices ||= (state.tokens || []).map(id => ({ id, name: 'iPhone', at: Date.now() }));
+// device: hash of its token, name, when paired and last seen, its encryption key (k), Face ID key.
+// A phone paired before end-to-end encryption has no key and pairs again; notifications go only to paired phones.
+state.devices = (state.devices || []).filter(d => d.k);
+state.subs = state.subs.filter(s => state.devices.some(d => d.id === s.dev));
 delete state.tokens;
 state.settings = { done: true, asked: true, atMac: false, quiet: '', muted: [], always: [], ...state.settings };
 state.names ||= {}; // custom agent names from the app: terminal -> name (herdr names are Latin-only)
@@ -417,8 +420,9 @@ function quiet(q, now) { // "23:00-08:00": across midnight too
 }
 
 // --- access
-// The mac itself (localhost) is let in right away; the phone by a cookie issued for the 6-digit code from the page on the mac.
-// After 5 wrong attempts login is closed until the page on the mac is refreshed: the code can't be brute-forced from the internet.
+// The mac itself (localhost) is let in right away; the phone by a cookie and a key it gets for the 6-digit code from the page on the mac.
+// Pairing is closed until "Pair a phone" is pressed on that page, then open for 10 minutes, 5 attempts or one phone, whichever
+// comes first: the rest of the time there's nothing to guess from the internet.
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const sha = t => crypto.createHash('sha256').update(t).digest('hex');
 
@@ -443,35 +447,74 @@ const lanIps = () => Object.entries(os.networkInterfaces()).filter(([name]) => /
   .filter(i => i.family === 'IPv4' && !i.internal && /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(i.address)).map(i => i.address);
 const macHost = () => localName ? `${localName}.local` : lanIps()[0] || 'localhost';
 
-let pairCode, pairFails;
+let pairCode, pairFails, pairAt, pairKey;
+const pairOpen = () => !!pairCode && Date.now() - pairAt < 600e3;
+const pairClosed = () => E('bad_code', 'Привязка закрыта. Открой Herdr на маке и нажми «Привязать телефон»',
+  'Pairing is closed. Open Herdr on the Mac and press “Pair a phone”');
 function newCode() {
   pairCode = String(crypto.randomInt(1e6)).padStart(6, '0');
   pairFails = 0;
-  console.log(`Pairing code: ${pairCode.slice(0, 3)} ${pairCode.slice(3)} (also shown at http://localhost:${PORT})`);
+  pairAt = Date.now();
+  pairKey = crypto.createECDH('prime256v1'); // one-time: the phone agrees its key against it
+  pairKey.generateKeys();
   return pairCode;
 }
 
-// ponytail: anyone who knows the address can lock login with wrong codes; then refresh the page. Per-IP limit — if that starts happening.
-function pair(code, name) {
+// ponytail: while pairing is open, anyone who knows the address can close it with wrong codes; then press the button again. Per-IP limit — if that starts happening.
+function pair(code, name, k) {
   const fail = (ru, en) => E('bad_code', ru, en);
-  if (!pairCode) throw fail('Вход закрыт после 5 неверных попыток. Обнови страницу Herdr на маке — там будет новый код',
-    'Pairing is closed after 5 wrong attempts. Reload the Herdr page on the Mac to get a new code');
+  if (!pairOpen()) throw pairClosed();
   code = String(code || '').replace(/\D/g, '');
-  if (code.length === 6 && crypto.timingSafeEqual(Buffer.from(code), Buffer.from(pairCode))) {
+  if (k && code.length === 6 && crypto.timingSafeEqual(Buffer.from(code), Buffer.from(pairCode))) {
     const token = crypto.randomBytes(32).toString('base64url');
-    const dev = { id: sha(token), name: String(name || 'Phone').slice(0, 40), at: Date.now(), seen: Date.now() };
+    const dev = { id: sha(token), name: String(name || 'Phone').slice(0, 40), at: Date.now(), seen: Date.now(), k: k.toString('base64') };
     state.devices = [...state.devices, dev].slice(-20);
     save();
     console.log('Device paired.');
-    newCode(); // the code is single-use: one peeked from the mac's screen is useless afterwards
+    pairCode = null; // single-use, and pairing closes behind the phone
     return token;
   }
   if (++pairFails >= 5) {
     pairCode = null;
-    console.log('5 wrong attempts in a row — pairing closed until the Mac page is reloaded.');
-    throw fail('Неверный код. Вход закрыт — обнови страницу Herdr на маке', 'Wrong code. Pairing is closed — reload the Herdr page on the Mac');
+    console.log('5 wrong attempts in a row — pairing closed.');
+    throw fail('Неверный код. Привязка закрыта — нажми «Привязать телефон» на маке ещё раз', 'Wrong code. Pairing is closed — press “Pair a phone” on the Mac again');
   }
   throw fail('Неверный код', 'Wrong code');
+}
+
+// --- end-to-end encryption
+// Cloudflare ends TLS on its side, so it could read everything that goes through the tunnel. Each phone therefore agrees its own key
+// with the mac at pairing, and every request and answer is sealed with it (AES-256-GCM): the tunnel carries noise.
+// The key is also the proof of who is asking — the cookie alone opens nothing.
+// ponytail: the app's code still comes through Cloudflare; one that tampers with it on purpose gets the key. No web app can close that.
+const seal = (k, plain, aad = '') => {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', k, iv).setAAD(Buffer.from(aad));
+  return Buffer.concat([iv, c.update(plain), c.final(), c.getAuthTag()]);
+};
+const unseal = (k, box, aad = '') => {
+  const d = crypto.createDecipheriv('aes-256-gcm', k, box.subarray(0, 12)).setAAD(Buffer.from(aad)).setAuthTag(box.subarray(-16));
+  return Buffer.concat([d.update(box.subarray(12, -16)), d.final()]);
+};
+// The phone takes the mac's half of the key, sends its own (ECDH) and, sealed with the agreed key, the code: the code never
+// travels in the open.
+const pairPub = () => pairKey.getPublicKey('base64url');
+function pairSealed(pub, box) {
+  let k, inner = {};
+  try {
+    k = crypto.createHash('sha256').update(pairKey.computeSecret(Buffer.from(String(pub), 'base64url'))).digest();
+    inner = JSON.parse(unseal(k, Buffer.from(String(box), 'base64url')));
+  } catch {} // not sealed against the current code — a wrong attempt like any other
+  return pair(inner.code, inner.name, k);
+}
+// A sealed request is good once and only while fresh: a copy caught in transit can't be sent again.
+// ponytail: kept in memory — right after a server restart a copy under two minutes old would pass once. On disk, if that ever matters.
+const used = new Map(); // nonce -> when
+function fresh(iv, t) {
+  const now = Date.now(), id = iv.toString('base64');
+  for (const [key, at] of used) { if (now - at < 300e3) break; used.delete(key); } // oldest first
+  if (!(Math.abs(now - t) < 120e3) || used.has(id)) return false;
+  used.set(id, now);
+  return true;
 }
 
 // The QR is drawn by macOS CoreImage — no libraries. We return a matrix of 0s and 1s, the page renders it as SVG.
@@ -627,12 +670,12 @@ async function startAgent({ cwd, kind, task, plan, notify }) {
 
 // --- photos from the phone are saved on the mac and the agent gets the path: Claude Code reads images by path.
 const UPLOADS = path.join(DATA, 'uploads'), IMAGE = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/heic': 'heic', 'image/webp': 'webp' };
-async function upload(req) {
-  const ext = IMAGE[req.headers['content-type']];
+function upload(type, buf) {
+  const ext = IMAGE[type];
   if (!ext) throw E('bad_type', 'Можно отправить только фото', 'Only photos can be sent');
   fs.mkdirSync(UPLOADS, { recursive: true, mode: 0o700 });
   const file = path.join(UPLOADS, `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(4).toString('hex')}.${ext}`);
-  fs.writeFileSync(file, await readBuf(req, 20 << 20), { mode: 0o600 });
+  fs.writeFileSync(file, buf, { mode: 0o600 });
   return file;
 }
 
@@ -647,7 +690,6 @@ const readBuf = (req, max) => new Promise((resolve, reject) => {
   req.on('data', c => { n += c.length; if (n > max) req.destroy(E('too_large', 'Слишком большой запрос', 'Request too large')); else parts.push(c); })
     .on('end', () => resolve(Buffer.concat(parts))).on('error', reject);
 });
-const readBody = async req => (await readBuf(req, 1e6)).toString('utf8');
 
 // An error with a message in both languages: the client gets the one it asked for.
 const E = (code, ru, en) => Object.assign(new Error(en), { code, ru });
@@ -656,9 +698,17 @@ async function handle(req, res) {
   // Russian for Russian phones (or when chosen in settings), English for everyone else
   const lang = /^ru/i.test(req.headers['x-lang'] || req.headers['accept-language'] || '') ? 'ru' : 'en', T = (ru, en) => lang === 'ru' ? ru : en;
   const tls = !!req.socket.encrypted;
+  let box; // the key and nonce a sealed request came with: the answer goes back sealed for that very request
   const send = (code, body, type = 'application/json') => {
-    const buf = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
-    const gz = /json|text|manifest/.test(type) && /gzip/.test(req.headers['accept-encoding'] || '');
+    let buf = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+    const zip = /json|text|manifest/.test(type);
+    if (box) { // the status and the type travel inside; outside every answer looks the same
+      const gz = zip && box.z;
+      buf = seal(box.k, Buffer.concat([Buffer.from(JSON.stringify({ s: code, type, gz }) + '\n'), gz ? zlib.gzipSync(buf) : buf]), box.iv);
+      code = 200;
+      type = 'application/octet-stream';
+    }
+    const gz = !box && zip && /gzip/.test(req.headers['accept-encoding'] || '');
     res.writeHead(code, {
       'Content-Type': type, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
       // the setup page (http) checks whether https is already working on the mac
@@ -673,14 +723,30 @@ async function handle(req, res) {
     return res.end();
   }
   try {
-    const url = new URL(req.url, 'http://x'), p = decodeURIComponent(url.pathname);
+    let url = new URL(req.url, 'http://x'), p = decodeURIComponent(url.pathname), method = req.method, type = req.headers['content-type'] || '', raw;
     const acc = access(req.headers, req.socket.remoteAddress), dev = acc === 'ok' ? deviceOf(req.headers) : null;
     if (dev && dev.lang !== lang) { dev.lang = lang; dirty = true; } // pushes go out in the device's language
     if (acc === 'deny') return send(403, { error: T('Доступ закрыт', 'Access denied') });
     if (p.startsWith('/api/')) {
       // over unencrypted Wi-Fi, serve only the setup page and the certificate
       if (!tls && acc !== 'mac') return send(403, { error: T('Открой Herdr по https', 'Open Herdr over https'), code: 'need_https' });
-      if (acc === 'pair' && p !== '/api/pair') return send(401, { error: T('Нужен код с мака', 'The code from the Mac is needed'), code: 'unpaired' });
+      // a phone's request comes sealed with its key; in the open there's only pairing (and error reports, which return nothing)
+      if (acc !== 'mac' && p !== '/api/pair' && !(dev && p === '/api/clientlog')) {
+        const unpaired = () => send(401, { error: T('Нужен код с мака', 'The code from the Mac is needed'), code: 'unpaired' });
+        if (!dev || p !== '/api/e' || method !== 'POST') return unpaired();
+        const buf = await readBuf(req, 21 << 20), k = Buffer.from(dev.k, 'base64');
+        let plain;
+        try { plain = unseal(k, buf); } catch { return unpaired(); }
+        const cut = plain.indexOf(10), head = JSON.parse(plain.subarray(0, cut)); // {t, m, p, type, z}, a line break, then the body
+        box = { k, iv: buf.subarray(0, 12), z: head.z }; // z — the phone can unpack gzip
+        // the phone's clock is off (or it's a copy of an old request): tell it our time, it tries again
+        if (!fresh(box.iv, head.t)) return send(409, { error: T('Запрос устарел', 'Stale request'), code: 'clock', now: Date.now() });
+        url = new URL('/api/' + head.p, 'http://x');
+        p = decodeURIComponent(url.pathname);
+        method = head.m;
+        type = head.type || '';
+        raw = plain.subarray(cut + 1);
+      }
       if (dev) {
         dev.seen = Date.now();
         dirty = true;
@@ -693,7 +759,7 @@ async function handle(req, res) {
     }
     const m = p.match(/^\/api\/agents\/([A-Za-z0-9][\w:-]*)(?:\/(prompt|keys|answer|rename|close))?$/);
 
-    if (req.method === 'GET') {
+    if (method === 'GET') {
       if (p === '/api/agents') return send(200, { agents: await agents(lang), mac: await mac(), unread: state.unread.length, lock: !!dev?.key });
       if (m && !m[2]) return send(200, await detail(m[1], url.searchParams.get('mv'), Math.min(MAX_FLAT, +url.searchParams.get('n') || BLOCKS), lang, dev));
       if (p === '/api/settings') return send(200, state.settings);
@@ -705,9 +771,12 @@ async function handle(req, res) {
       if (p === '/api/push/key') return send(200, { key: vapidPub });
       if (p === '/api/setup') {
         if (acc !== 'mac') return send(403, { error: T('Только с мака', 'Mac only') });
-        if (!pairCode && url.searchParams.has('renew')) newCode(); // the page on the mac was refreshed — login is open again
         const setupUrl = PUBLIC_HOST ? `https://${PUBLIC_HOST}` : `http://${macHost()}:${PORT}`;
-        return send(200, { code: pairCode, url: setupUrl, qr: await qr(setupUrl).catch(() => null) });
+        return send(200, { code: pairOpen() ? pairCode : null, url: setupUrl, qr: await qr(setupUrl).catch(() => null) });
+      }
+      if (p === '/api/pair') { // the mac's half of the key for the phone that is about to send the code
+        if (!pairOpen()) throw pairClosed();
+        return send(200, { pub: pairPub() });
       }
       if (p === '/ca.cer') return send(200, creds.caDer, 'application/x-x509-ca-cert');
       const name = p === '/' ? 'index.html' : path.basename(p), file = path.join(PUB, name);
@@ -715,12 +784,17 @@ async function handle(req, res) {
       return send(200, fs.readFileSync(file), TYPES[name.split('.').pop()] || 'application/octet-stream');
     }
 
-    if (req.method !== 'POST') return send(405, { error: T('Метод не поддерживается', 'Method not allowed') });
-    if (p === '/api/upload') return send(200, { path: await upload(req) });
-    if (!/^application\/json/.test(req.headers['content-type'] || '')) return send(415, { error: T('Нужен JSON', 'JSON expected') });
-    const body = JSON.parse(await readBody(req));
+    if (method !== 'POST') return send(405, { error: T('Метод не поддерживается', 'Method not allowed') });
+    if (p === '/api/upload') return send(200, { path: upload(type, raw || await readBuf(req, 20 << 20)) });
+    if (!/^application\/json/.test(type)) return send(415, { error: T('Нужен JSON', 'JSON expected') });
+    const body = JSON.parse((raw || await readBuf(req, 1e6)).toString('utf8'));
     if (p === '/api/pair') {
-      res.setHeader('Set-Cookie', `hp=${pair(body.code, body.name)}; Max-Age=34560000; Path=/; HttpOnly; Secure; SameSite=Strict`);
+      // a page loaded before the update still sends the bare code: it must not burn an attempt
+      if (!body.pub) throw E('old_app', 'Приложение обновилось — закрой его и открой заново', 'The app was updated — close it and open it again');
+      res.setHeader('Set-Cookie', `hp=${pairSealed(body.pub, body.box)}; Max-Age=34560000; Path=/; HttpOnly; Secure; SameSite=Strict`);
+    } else if (p === '/api/setup') { // "Pair a phone" on the mac's page: a new code, pairing is open
+      if (acc !== 'mac') return send(403, { error: T('Только с мака', 'Mac only') });
+      newCode();
     } else if (p.startsWith('/api/lock/')) {
       if (!dev) return send(403, { error: T('Face ID — только на телефоне', 'Face ID is for phones only') });
       return send(200, lockApi(p.slice(10), body, dev, req.headers.host || ''));
@@ -781,7 +855,6 @@ function main() {
   tlsServer.listen(TLS_PORT);
   http.createServer(handle).listen(PORT, () => {
     console.log(`Herdr Pocket: http://localhost:${PORT} · phone: http://${macHost()}:${PORT}`);
-    newCode();
   });
   // the mac's address changed — reissue the certificate without a restart
   setInterval(() => {
@@ -880,5 +953,5 @@ if (require.main === module) {
   else main();
 }
 
-module.exports = { access, pair, newCode, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion, stillUnread,
+module.exports = { access, pair, newCode, pairPub, pairSealed, seal, unseal, fresh, state, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion, stillUnread,
   wantsAttention, vapidAuth, vapidPub, encrypt, notice, toolLabel };

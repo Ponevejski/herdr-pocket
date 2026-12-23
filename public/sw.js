@@ -1,6 +1,6 @@
 // Service worker: notifications and offline launch. When the mac is unreachable (phone away from home),
 // the app still opens from cache and honestly says the mac isn't responding, instead of a Safari error.
-const SHELL = 'shell-v7', FILES = ['/', '/app.js', '/render.js', '/err.js', '/i18n.js', '/icon.png', '/manifest.webmanifest'];
+const SHELL = 'shell-v8', FILES = ['/', '/app.js', '/render.js', '/err.js', '/i18n.js', '/icon.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', e => {
   self.skipWaiting();

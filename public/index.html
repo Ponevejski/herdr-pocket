@@ -508,7 +508,8 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
       <div>
         <b data-t="connectTitle"></b>
         <p><span data-t="connectHint"></span> <span id="macUrl"></span>.<span id="sameWifi" data-t="sameWifi"></span></p>
-        <p><span data-t="pairingCode"></span><span id="macCode"></span></p>
+        <p id="codeLine" hidden><span data-t="pairingCode"></span><span id="macCode"></span><span data-t="codeTtl"></span></p>
+        <button class="btn" id="pairOpen" data-t="pairOpen" hidden></button>
       </div>
     </div>
     <nav class="dock">
@@ -668,9 +669,9 @@ dialog .cell.row2 { justify-content: flex-start; text-align: left; }
   </form>
 </dialog>
 <!-- the version in the URL: the page always loads its own scripts, not ones stuck in a cache -->
-<script src="/err.js?v=8"></script>
-<script src="/i18n.js?v=8"></script>
-<script src="/render.js?v=8"></script>
-<script src="/app.js?v=8"></script>
+<script src="/err.js?v=9"></script>
+<script src="/i18n.js?v=9"></script>
+<script src="/render.js?v=9"></script>
+<script src="/app.js?v=9"></script>
 </body>
 </html>

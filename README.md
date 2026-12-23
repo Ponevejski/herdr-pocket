@@ -29,7 +29,7 @@ node server.js install
 ```
 
 The server is registered with launchd: it starts when you log in and restarts itself if it crashes.
-Open http://localhost:8737 on the Mac — you'll see your agents, and a QR code and a pairing code at the bottom.
+Open http://localhost:8737 on the Mac — you'll see your agents, and a QR code and a **Pair a phone** button at the bottom.
 
 Then pick how the phone connects.
 
@@ -48,21 +48,23 @@ restarts the server. The Mac keeps an outbound connection to Cloudflare and the 
 real certificate, so neither your router nor a VPN on the Mac gets in the way.
 
 Pair the iPhone: open http://localhost:8737 on the Mac → point the iPhone camera at the QR code → in Safari tap
-Share → Add to Home Screen → open Herdr from the icon and enter the code from the Mac → enable notifications.
+Share → Add to Home Screen → open Herdr from the icon → press **Pair a phone** on the Mac and enter the code it
+shows → enable notifications.
 
-Cloudflare terminates TLS on its side (like any CDN), so it can technically see the screen and the chat.
+Cloudflare terminates TLS on its side (like any CDN), so the app encrypts everything once more between the phone
+and the Mac — see [Security](#security) for what Cloudflare can and cannot see.
 To turn the tunnel off: `node server.js tunnel off`.
 
 ### Option 2. Home only, over Wi-Fi
 
 Everything stays on your home network. Once, at home: phone and Mac on the same Wi-Fi, VPN on the phone turned off.
 
-1. Open http://localhost:8737 on the Mac — the QR code and pairing code are at the bottom.
+1. Open http://localhost:8737 on the Mac — the QR code and the **Pair a phone** button are at the bottom.
 2. Point the iPhone camera at the QR code. A setup page opens with three steps:
    download the certificate → install the profile (Settings → Profile Downloaded) →
    enable full trust (Settings → General → About → Certificate Trust Settings → "Herdr Pocket").
 3. Once the page sees the certificate working, an "Open Herdr" button appears.
-4. Share → Add to Home Screen. Open Herdr from the icon and enter the code from the Mac.
+4. Share → Add to Home Screen. Open Herdr from the icon, press **Pair a phone** on the Mac and enter the code it shows.
 5. Enable notifications on the card in the app.
 
 If the `.local` address doesn't open, the Mac page also shows a numeric address (`http://192.168.…:8737`), but an app
@@ -71,9 +73,11 @@ added by IP address breaks when the router gives the Mac a different one.
 ## Update and uninstall
 
 ```sh
-git pull && node server.js install   # update: settings, paired phones and the tunnel are kept
+git pull && node server.js install   # update: settings, paired phones and the tunnel are kept (*)
 node server.js uninstall             # stop the server and remove it from launchd
 ```
+
+(*) Phones paired before end-to-end encryption was added have no key: after that update, pair them once more.
 
 Data lives in `~/Library/Application Support/Herdr Pocket` — delete that folder to wipe everything
 (plus `cloudflared tunnel delete herdr-pocket` if you set up the tunnel).
@@ -147,8 +151,18 @@ Almost everything is in the app itself (the gear). A few rare things are environ
 The app can type into your terminals, so:
 
 - the app works over HTTPS only; over plain HTTP the network gets just the setup page and the certificate;
-- nothing can be seen or sent without the code from the Mac; the code is single-use, and after 5 wrong attempts
-  pairing is closed until you reload the page on the Mac — the code can't be brute-forced from the internet;
+- pairing is closed by default: a code exists only after you press **Pair a phone** on the Mac's own page, and only
+  for 10 minutes, 5 attempts or one phone, whichever comes first. The rest of the time there is nothing to guess
+  from the internet;
+- end-to-end encryption: at pairing the phone and the Mac agree on a key (ECDH; the code travels sealed, never in
+  the open), and from then on every request and answer is sealed with it (AES-256-GCM). Through the tunnel
+  Cloudflare sees only that the phone talks to the Mac — when, how much, from which address — not the agents, the
+  chat, the screen, the photos or what you send;
+- that key is also the proof of who is asking: the cookie alone opens nothing, a captured request can't be sent
+  again, and a changed one is refused;
+- what encryption can't cover: the app's own code is still delivered through Cloudflare, so a Cloudflare that
+  tampers with it on purpose could take the key. No web app can rule that out; if that's your threat model, use
+  the home Wi-Fi option;
 - requests from the tunnel arrive at the Mac from localhost but never get the Mac's own privileges;
 - Face ID unlock (Settings → Security): the passkey lives on the phone and the server verifies its signature;
   if the app hasn't been used for longer than the chosen time, the server returns nothing until you confirm with Face ID;

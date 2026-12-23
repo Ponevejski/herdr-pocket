@@ -1,7 +1,8 @@
 // node test.js — checks the logic that breaks silently: transcript parsing, rendering, access, push signing and encryption.
 'use strict';
-const assert = require('assert'), crypto = require('crypto');
-const { access, pair, newCode, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion, stillUnread,
+const assert = require('assert'), crypto = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-test-')); // the server keeps its state under HOME: the tests must not touch the real one
+const { access, pair, newCode, pairPub, pairSealed, seal, unseal, fresh, state, parseTranscript, toBlocks, diffOf, dialog, quiet, verifyAssertion, stillUnread,
   wantsAttention, vapidAuth, vapidPub, encrypt, notice, toolLabel } = require('./server.js');
 const { md, ansi, tidy } = require('./public/render.js');
 
@@ -106,10 +107,42 @@ assert.strictEqual(access({ host: 'mac.local:8738', origin: 'https://mac.local:8
 assert.strictEqual(access({ host: 'localhost:8738', 'cf-connecting-ip': '1.2.3.4' }, L, st), 'pair', 'from the tunnel — not the mac, even with Host: localhost');
 assert.strictEqual(access({ host: 'herdr.example.com', origin: 'https://herdr.example.com', 'cf-connecting-ip': '1.2.3.4', cookie: 'hp=good' }, L, st), 'ok', 'phone via the tunnel');
 
-// --- code guessing: after 5 failures login stays closed even for the right code until the mac issues a new one
+// --- pairing: closed until the mac opens it; after 5 failures closed even for the right code
+assert.throws(() => pair('000000'), /Pairing is closed/, 'closed by default');
 const code = newCode();
 for (let i = 0; i < 5; i++) assert.throws(() => pair('x'), /Wrong code/);
 assert.throws(() => pair(code), /Pairing is closed/);
+
+{
+  // --- pairing as the phone does it: ECDH against the mac's one-time key, the code sealed with the agreed key
+  const sha256 = b => crypto.createHash('sha256').update(b).digest();
+  const phonePair = (code, macPub) => {
+    const me = crypto.createECDH('prime256v1'), pub = me.generateKeys('base64url'), k = sha256(me.computeSecret(Buffer.from(macPub, 'base64url')));
+    return { pub, k, box: seal(k, JSON.stringify({ code, name: 'Test' })).toString('base64url') };
+  };
+  let good = newCode(), ph = phonePair(good, pairPub());
+  assert.throws(() => pairSealed(ph.pub, phonePair(good, crypto.createECDH('prime256v1').generateKeys('base64url')).box), /Wrong code/, 'sealed with another key');
+  assert.throws(() => pair(good), /Wrong code/, 'the bare code without a key pairs nothing');
+  const token = pairSealed(ph.pub, ph.box), dev = state.devices.at(-1);
+  assert.strictEqual(dev.id, sha256(token).toString('hex'));
+  assert.ok(Buffer.from(dev.k, 'base64').equals(ph.k), 'both sides hold the same key');
+  assert.throws(() => pairSealed(ph.pub, ph.box), /Pairing is closed/, 'the code is single-use and pairing closes behind the phone');
+
+  // --- sealing: what one side seals only the other opens, and only untouched and for the same request
+  const k = crypto.randomBytes(32), boxed = seal(k, 'привет', 'req');
+  assert.strictEqual(unseal(k, boxed, 'req').toString(), 'привет');
+  assert.ok(!boxed.includes('привет'), 'no plain text inside');
+  assert.throws(() => unseal(crypto.randomBytes(32), boxed, 'req'), 'another key');
+  assert.throws(() => unseal(k, boxed, 'other'), 'an answer to another request');
+  assert.throws(() => unseal(k, Buffer.concat([boxed.subarray(0, 20), Buffer.from([boxed[20] ^ 1]), boxed.subarray(21)]), 'req'), 'tampered');
+  assert.throws(() => unseal(k, Buffer.alloc(5)), 'garbage');
+  // a request is accepted once and only with a fresh time
+  const iv = crypto.randomBytes(12);
+  assert.ok(fresh(iv, Date.now()), 'first time');
+  assert.ok(!fresh(iv, Date.now()), 'replayed');
+  assert.ok(!fresh(crypto.randomBytes(12), Date.now() - 300e3), 'old');
+  assert.ok(!fresh(crypto.randomBytes(12), undefined), 'no time');
+}
 
 // --- icon badge: only notified agents that are still waiting; done after working again or closed — gone
 const ag = (id, status) => ({ id, status });

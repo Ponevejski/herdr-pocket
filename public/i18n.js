@@ -17,7 +17,7 @@ const I18N = {
     pairStep2: '«На экран „Домой“»', pairStep2Hint: 'Пролистай меню вниз, если пункта не видно, и нажми «Добавить».',
     pairStep3: 'Открой Herdr с иконки', pairStep3Hint: 'Там введёшь код с мака.',
     inBrowser: 'Продолжить в браузере',
-    pairCodeLead: 'Введи код со страницы Herdr на маке — <b>http://localhost:8737</b>.', code: 'Код', connect: 'Подключить',
+    pairCodeLead: 'Открой Herdr на маке — <b>http://localhost:8737</b>, нажми «Привязать телефон» и введи код.', code: 'Код', connect: 'Подключить',
     // lock
     locked: 'Заблокировано', unlock: 'Войти с Face ID',
     lockHint: 'Herdr закрывается, если им какое-то время не пользоваться. Время — в настройках.',
@@ -33,7 +33,7 @@ const I18N = {
     homeTitle: 'Добавь Herdr на экран «Домой»',
     homeText: 'Тогда он откроется как приложение и сможет присылать уведомления: «Поделиться» → «На экран „Домой“».',
     connectTitle: 'Подключить iPhone', connectHint: 'Наведи камеру iPhone на код или открой в Safari',
-    sameWifi: ' Телефон должен быть в той же Wi-Fi сети.', pairingCode: 'Код входа:', codeClosed: 'закрыт после 5 ошибок — обнови страницу',
+    sameWifi: ' Телефон должен быть в той же Wi-Fi сети.', pairingCode: 'Код входа:', codeTtl: 'Действует 10 минут, на один телефон.', pairOpen: 'Привязать телефон',
     // time
     now: 'сейчас', min: n => `${n} мин`, hours: n => `${n} ч`, yesterday: 'вчера', days: n => `${n} дн`,
     // chat
@@ -88,7 +88,7 @@ const I18N = {
     pairStep2: 'Add to Home Screen', pairStep2Hint: 'Scroll the menu down if you don’t see it, then tap Add.',
     pairStep3: 'Open Herdr from the icon', pairStep3Hint: 'Enter the code from your Mac there.',
     inBrowser: 'Continue in the browser',
-    pairCodeLead: 'Enter the code from the Herdr page on your Mac — <b>http://localhost:8737</b>.', code: 'Code', connect: 'Connect',
+    pairCodeLead: 'Open Herdr on your Mac — <b>http://localhost:8737</b>, press “Pair a phone” and enter the code.', code: 'Code', connect: 'Connect',
     locked: 'Locked', unlock: 'Unlock with Face ID',
     lockHint: 'Herdr locks after a while without use. Set the time in settings.',
     agents: 'Agents', newAgent: 'New agent', settings: 'Settings', waitingForYou: 'Waiting for you',
@@ -102,7 +102,7 @@ const I18N = {
     homeTitle: 'Add Herdr to your Home Screen',
     homeText: 'Then it opens like an app and can send notifications: Share → Add to Home Screen.',
     connectTitle: 'Connect an iPhone', connectHint: 'Point the iPhone camera at the code or open in Safari',
-    sameWifi: ' The phone must be on the same Wi-Fi.', pairingCode: 'Pairing code:', codeClosed: 'closed after 5 wrong attempts — reload the page',
+    sameWifi: ' The phone must be on the same Wi-Fi.', pairingCode: 'Pairing code:', codeTtl: 'Valid for 10 minutes, for one phone.', pairOpen: 'Pair a phone',
     now: 'now', min: n => `${n} min`, hours: n => `${n} h`, yesterday: 'yesterday', days: n => `${n} d`,
     pickAgent: 'Pick an agent on the left', actions: 'Agent actions', screen: 'Terminal screen', loadEarlier: 'Load earlier', toBottom: 'Down to new messages',
     stop: 'Stop', working: 'Working', workingFor: s => `Working · ${s}`, more: n => `+${n} more`, photo: 'Photo', photoN: n => `Photo ${n}`,
